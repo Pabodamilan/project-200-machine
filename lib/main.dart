@@ -2952,7 +2952,9 @@ class ManageUsersScreen extends StatefulWidget {
   // "Apply Technical Defaults" dialog's text can be rendered and checked
   // against a fake backend without touching the real one.
   final FirebaseFirestore? firestoreOverride;
-  const ManageUsersScreen({super.key, this.firestoreOverride});
+  // Test seam only — production uses FirebaseAuth's current user.
+  final String? currentUidOverride;
+  const ManageUsersScreen({super.key, this.firestoreOverride, this.currentUidOverride});
 
   @override
   State<ManageUsersScreen> createState() => _ManageUsersScreenState();
@@ -3132,7 +3134,23 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                             : null,
                       ),
                       title: Text(data['name'] ?? 'No name'),
-                      subtitle: Text('${data['email'] ?? ''}\nRole: $role'),
+                      subtitle: role == 'unloading_site'
+                          ? Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text('${data['email'] ?? ''}\nRole: $role'),
+                                UnloadingSitesSummary(
+                                  key: ValueKey('manage-users-unloading-sites-$userId'),
+                                  siteIds: (data['unloadingSiteIds'] as List?)
+                                          ?.map((e) => e.toString())
+                                          .toList() ??
+                                      const <String>[],
+                                  db: widget.firestoreOverride,
+                                ),
+                              ],
+                            )
+                          : Text('${data['email'] ?? ''}\nRole: $role'),
                       isThreeLine: true,
                       onTap: () {
                         pushWebAware(
@@ -3567,6 +3585,7 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                           // editable afterward unlike the role value itself.
                           if (role == 'unloading_site')
                             IconButton(
+                              key: ValueKey('manage-users-edit-unloading-sites-$userId'),
                               icon: const Icon(
                                 Icons.location_on,
                                 color: Colors.teal,
@@ -3574,6 +3593,8 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                               tooltip: 'Edit Unloading Sites',
                               onPressed: () => _showEditUnloadingSitesDialog(
                                 context: context,
+                                db: _db,
+                                actorUid: widget.currentUidOverride ?? currentUserUid,
                                 userId: userId,
                                 userName: (data['name'] ?? 'this user')
                                     .toString(),
@@ -3654,22 +3675,81 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
 // recreate the account (the role value itself still has no post-creation
 // edit path, same as every other role here — only this per-role list field
 // gets one, since site assignment is expected to change over time).
+// Writes ONLY the existing users/{uid}.unloadingSiteIds field.
+class SiteAssignmentException implements Exception {
+  final String message;
+  const SiteAssignmentException(this.message);
+  @override
+  String toString() => message;
+}
+
+// Admin / owner only (same as the users write rule). The account itself can
+// never change its own sites: role 'unloading_site' is not admin/owner.
+Future<void> saveUnloadingSiteAssignment({
+  required FirebaseFirestore db,
+  required String? actorUid,
+  required String targetUid,
+  required List<String> siteIds,
+}) async {
+  if (actorUid == null || actorUid.isEmpty) {
+    throw const SiteAssignmentException('Not signed in.');
+  }
+  final actor = await db.collection('users').doc(actorUid).get();
+  final actorRole = (actor.data()?['role'] ?? '').toString();
+  if (actorRole != 'admin' && actorRole != 'owner') {
+    throw const SiteAssignmentException('Only an admin or owner can change assigned sites.');
+  }
+  await db.collection('users').doc(targetUid).update({'unloadingSiteIds': siteIds});
+}
+
+// "Sites: A, B" line under an unloading_site user in Manage Users.
+class UnloadingSitesSummary extends StatelessWidget {
+  final List<String> siteIds;
+  final FirebaseFirestore? db;
+  const UnloadingSitesSummary({super.key, required this.siteIds, this.db});
+
+  @override
+  Widget build(BuildContext context) {
+    if (siteIds.isEmpty) {
+      return Text('Sites: none assigned',
+          style: TextStyle(fontSize: 12, color: Colors.red[700]));
+    }
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+      stream: ReferenceCollectionCache.stream('sites', db: db),
+      builder: (context, snap) {
+        final byId = {for (final d in snap.data?.docs ?? const []) d.id: d.data()};
+        final names = siteIds
+            .map((id) => siteDisplayName(siteId: id, loaded: snap.hasData, siteData: byId[id]))
+            .join(', ');
+        return Text('Sites: $names',
+            style: const TextStyle(fontSize: 12), maxLines: 2, overflow: TextOverflow.ellipsis);
+      },
+    );
+  }
+}
+
 void _showEditUnloadingSitesDialog({
   required BuildContext context,
   required String userId,
   required String userName,
   required Set<String> currentSiteIds,
+  FirebaseFirestore? db,
+  String? actorUid,
 }) {
+  final firestore = db ?? FirebaseFirestore.instance;
   final selected = Set<String>.from(currentSiteIds);
+  var query = '';
+  String? error;
+  var saving = false;
   showDialog(
     context: context,
     builder: (dialogContext) => StatefulBuilder(
       builder: (dialogContext, setDialogState) => AlertDialog(
         title: Text('Unloading Sites — $userName'),
         content: SizedBox(
-          width: 360,
+          width: 380,
           child: StreamBuilder<QuerySnapshot>(
-            stream: ReferenceCollectionCache.stream('sites'),
+            stream: ReferenceCollectionCache.stream('sites', db: db),
             builder: (context, snapshot) {
               if (!snapshot.hasData) {
                 return const Padding(
@@ -3677,37 +3757,108 @@ void _showEditUnloadingSitesDialog({
                   child: Center(child: CircularProgressIndicator()),
                 );
               }
-              final sites = snapshot.data!.docs.where((doc) {
+              final allDocs = snapshot.data!.docs;
+              final existingIds = allDocs.map((d) => d.id).toSet();
+              // Unloading-capable sites only (same filter as Add User): a
+              // loading-only site never gets an unloading_feed, so assigning
+              // it would show nothing.
+              final sites = allDocs.where((doc) {
                 final d = doc.data() as Map<String, dynamic>;
                 return d['canBeUnloadingSite'] != false;
-              }).toList();
-              if (sites.isEmpty) {
-                return const Padding(
-                  padding: EdgeInsets.all(12),
-                  child: Text('No unloading sites found.'),
-                );
-              }
-              return SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: sites.map((doc) {
-                    final d = doc.data() as Map<String, dynamic>;
-                    final siteName = (d['name'] ?? '').toString();
-                    return CheckboxListTile(
-                      title: Text(siteName),
-                      value: selected.contains(doc.id),
-                      contentPadding: EdgeInsets.zero,
-                      controlAffinity: ListTileControlAffinity.leading,
-                      onChanged: (val) => setDialogState(() {
-                        if (val == true) {
-                          selected.add(doc.id);
-                        } else {
-                          selected.remove(doc.id);
-                        }
-                      }),
-                    );
-                  }).toList(),
-                ),
+              }).toList()
+                ..sort((a, b) => ((a.data() as Map)['name'] ?? '')
+                    .toString()
+                    .toLowerCase()
+                    .compareTo(((b.data() as Map)['name'] ?? '').toString().toLowerCase()));
+              final q = query.trim().toLowerCase();
+              final visible = q.isEmpty
+                  ? sites
+                  : sites
+                      .where((doc) => ((doc.data() as Map)['name'] ?? '')
+                          .toString()
+                          .toLowerCase()
+                          .contains(q))
+                      .toList();
+              // Assigned ids with no sites doc (deleted site) — listed so the
+              // admin can see and untick them instead of a raw id elsewhere.
+              final missing = selected.where((id) => !existingIds.contains(id)).toList();
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    key: const ValueKey('edit-unloading-sites-search'),
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      prefixIcon: Icon(Icons.search, size: 18),
+                      hintText: 'Search sites',
+                    ),
+                    onChanged: (v) => setDialogState(() => query = v),
+                  ),
+                  const SizedBox(height: 8),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final id in missing)
+                            CheckboxListTile(
+                              key: ValueKey('edit-unloading-sites-missing-$id'),
+                              title: SiteNameLabel(
+                                resolveSiteName(siteId: id, loaded: true),
+                                style: TextStyle(color: Colors.red[700]),
+                              ),
+                              value: selected.contains(id),
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              controlAffinity: ListTileControlAffinity.leading,
+                              onChanged: (val) => setDialogState(() {
+                                if (val == true) {
+                                  selected.add(id);
+                                } else {
+                                  selected.remove(id);
+                                }
+                              }),
+                            ),
+                          if (visible.isEmpty && missing.isEmpty)
+                            const Padding(
+                              padding: EdgeInsets.all(12),
+                              child: Text('No unloading sites found.'),
+                            ),
+                          for (final doc in visible)
+                            CheckboxListTile(
+                              key: ValueKey('edit-unloading-sites-${doc.id}'),
+                              title: Text(siteDisplayName(
+                                siteId: doc.id,
+                                loaded: true,
+                                siteData: doc.data() as Map<String, dynamic>,
+                              )),
+                              value: selected.contains(doc.id),
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              controlAffinity: ListTileControlAffinity.leading,
+                              onChanged: (val) => setDialogState(() {
+                                if (val == true) {
+                                  selected.add(doc.id);
+                                } else {
+                                  selected.remove(doc.id);
+                                }
+                              }),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (error != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        error!,
+                        key: const ValueKey('edit-unloading-sites-error'),
+                        style: TextStyle(color: Colors.red[700], fontSize: 12),
+                      ),
+                    ),
+                ],
               );
             },
           ),
@@ -3718,13 +3869,41 @@ void _showEditUnloadingSitesDialog({
             child: const Text('Cancel'),
           ),
           ElevatedButton(
-            onPressed: () async {
-              await FirebaseFirestore.instance
-                  .collection('users')
-                  .doc(userId)
-                  .update({'unloadingSiteIds': selected.toList()});
-              if (dialogContext.mounted) Navigator.pop(dialogContext);
-            },
+            key: const ValueKey('edit-unloading-sites-save'),
+            onPressed: saving
+                ? null
+                : () async {
+                    setDialogState(() {
+                      saving = true;
+                      error = null;
+                    });
+                    try {
+                      await saveUnloadingSiteAssignment(
+                        db: firestore,
+                        actorUid: actorUid ?? FirebaseAuth.instance.currentUser?.uid,
+                        targetUid: userId,
+                        siteIds: selected.toList(),
+                      );
+                      if (dialogContext.mounted) {
+                        Navigator.pop(dialogContext);
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Unloading sites updated. The user sees them on next login.',
+                            ),
+                          ),
+                        );
+                      }
+                    } catch (e) {
+                      final msg = e is FirebaseException
+                          ? 'Not saved: ${e.code} (users/$userId.unloadingSiteIds)'
+                          : 'Not saved: $e';
+                      setDialogState(() {
+                        saving = false;
+                        error = msg;
+                      });
+                    }
+                  },
             child: const Text('SAVE'),
           ),
         ],
@@ -8394,7 +8573,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
                   final trimmedUnloadingSiteName = unloadingSiteName.trim();
                   final editBatch = FirebaseFirestore.instance.batch();
                   final resolvedUnloadingSiteId =
-                      await _reconcileUnloadingFeedEntry(
+                      await reconcileUnloadingFeedEntry(
                         batch: editBatch,
                         recordId: ref.id,
                         oldSiteId: data['unloadingSiteId'] as String?,
@@ -8410,6 +8589,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
                         sourceType: data['isManualEntry'] == true
                             ? 'manual_report'
                             : 'work_record',
+                        sourceRef: ref,
                       );
                   editBatch.update(ref, {
                     'siteName': siteNameController.text.trim(),
@@ -8432,7 +8612,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
                     'cubeCount': cubeController.text.trim(),
                     'loadType': editedLoadType,
                   });
-                  await editBatch.commit();
+                  await commitWithUnloadingFeed(editBatch);
 
                   // Sync the edit back to the same Sheet row (update-in-place
                   // via recordId) instead of appending a duplicate. Column
@@ -8627,7 +8807,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
                   (selectedUnloadingSiteName ?? '').trim();
               String? resolvedUnloadingSiteId;
               if (trimmedUnloadingSiteName.isNotEmpty) {
-                resolvedUnloadingSiteId = await _reconcileUnloadingFeedEntry(
+                resolvedUnloadingSiteId = await reconcileUnloadingFeedEntry(
                   batch: addBatch,
                   recordId: newReportRef.id,
                   oldSiteId: null,
@@ -8641,6 +8821,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
                   // moment it was digitized is the closest thing available.
                   time: FieldValue.serverTimestamp(),
                   sourceType: 'manual_report',
+                  sourceRef: newReportRef,
                 );
               }
               addBatch.set(newReportRef, {
@@ -8668,7 +8849,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
                 'createdAt': FieldValue.serverTimestamp(),
                 'isManualEntry': true,
               });
-              await addBatch.commit();
+              await commitWithUnloadingFeed(addBatch);
 
               if (dialogContext.mounted) {
                 Navigator.pop(dialogContext);
@@ -9201,7 +9382,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
           snapData['unloadingSiteName'] as String?,
         );
         if (siteId != null) {
-          _stageUnloadingFeedDelete(
+          stageUnloadingFeedDelete(
             batch: deleteBatch,
             siteId: siteId,
             recordId: ref.id,
@@ -9209,7 +9390,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
         }
       }
       deleteBatch.delete(ref);
-      await deleteBatch.commit();
+      await commitWithUnloadingFeed(deleteBatch);
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -9274,7 +9455,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
       // write only, the site itself isn't changing, so this just refreshes
       // 'time' to the real (manual) completion moment.
       final completeBatch = FirebaseFirestore.instance.batch();
-      await _reconcileUnloadingFeedEntry(
+      await reconcileUnloadingFeedEntry(
         batch: completeBatch,
         recordId: ref.id,
         oldSiteId: data['unloadingSiteId'] as String?,
@@ -9285,6 +9466,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
         date: (data['date'] ?? '').toString(),
         time: FieldValue.serverTimestamp(),
         sourceType: 'work_record',
+        sourceRef: ref,
       );
       completeBatch.update(ref, {
         'isCompleted': true,
@@ -9293,7 +9475,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
         'manuallyCompleted': true,
         'completedByName': currentUserName,
       });
-      await completeBatch.commit();
+      await commitWithUnloadingFeed(completeBatch);
 
       final merged = {...data, 'isCompleted': true, 'isVerified': true};
       final syncRow = [
@@ -11504,7 +11686,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
                   final trimmedUnloadingSiteName = unloadingSiteName.trim();
                   final editBatch = FirebaseFirestore.instance.batch();
                   final resolvedUnloadingSiteId =
-                      await _reconcileUnloadingFeedEntry(
+                      await reconcileUnloadingFeedEntry(
                         batch: editBatch,
                         recordId: ref.id,
                         oldSiteId: data['unloadingSiteId'] as String?,
@@ -11520,6 +11702,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
                         sourceType: data['isManualEntry'] == true
                             ? 'manual_report'
                             : 'work_record',
+                        sourceRef: ref,
                       );
                   editBatch.update(ref, {
                     'siteName': siteNameController.text.trim(),
@@ -11542,7 +11725,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
                     'cubeCount': cubeController.text.trim(),
                     'loadType': editedLoadType,
                   });
-                  await editBatch.commit();
+                  await commitWithUnloadingFeed(editBatch);
 
                   // Sync the edit back to the same Sheet row (update-in-place
                   // via recordId) instead of appending a duplicate. Column
@@ -11737,7 +11920,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
                   (selectedUnloadingSiteName ?? '').trim();
               String? resolvedUnloadingSiteId;
               if (trimmedUnloadingSiteName.isNotEmpty) {
-                resolvedUnloadingSiteId = await _reconcileUnloadingFeedEntry(
+                resolvedUnloadingSiteId = await reconcileUnloadingFeedEntry(
                   batch: addBatch,
                   recordId: newReportRef.id,
                   oldSiteId: null,
@@ -11751,6 +11934,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
                   // moment it was digitized is the closest thing available.
                   time: FieldValue.serverTimestamp(),
                   sourceType: 'manual_report',
+                  sourceRef: newReportRef,
                 );
               }
               addBatch.set(newReportRef, {
@@ -11778,7 +11962,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
                 'createdAt': FieldValue.serverTimestamp(),
                 'isManualEntry': true,
               });
-              await addBatch.commit();
+              await commitWithUnloadingFeed(addBatch);
 
               if (dialogContext.mounted) {
                 Navigator.pop(dialogContext);
@@ -12311,7 +12495,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
           snapData['unloadingSiteName'] as String?,
         );
         if (siteId != null) {
-          _stageUnloadingFeedDelete(
+          stageUnloadingFeedDelete(
             batch: deleteBatch,
             siteId: siteId,
             recordId: ref.id,
@@ -12319,7 +12503,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
         }
       }
       deleteBatch.delete(ref);
-      await deleteBatch.commit();
+      await commitWithUnloadingFeed(deleteBatch);
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -12384,7 +12568,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
       // write only, the site itself isn't changing, so this just refreshes
       // 'time' to the real (manual) completion moment.
       final completeBatch = FirebaseFirestore.instance.batch();
-      await _reconcileUnloadingFeedEntry(
+      await reconcileUnloadingFeedEntry(
         batch: completeBatch,
         recordId: ref.id,
         oldSiteId: data['unloadingSiteId'] as String?,
@@ -12395,6 +12579,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
         date: (data['date'] ?? '').toString(),
         time: FieldValue.serverTimestamp(),
         sourceType: 'work_record',
+        sourceRef: ref,
       );
       completeBatch.update(ref, {
         'isCompleted': true,
@@ -12403,7 +12588,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
         'manuallyCompleted': true,
         'completedByName': currentUserName,
       });
-      await completeBatch.commit();
+      await commitWithUnloadingFeed(completeBatch);
 
       final merged = {...data, 'isCompleted': true, 'isVerified': true};
       final syncRow = [
@@ -14294,7 +14479,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
                   final trimmedUnloadingSiteName = unloadingSiteName.trim();
                   final editBatch = FirebaseFirestore.instance.batch();
                   final resolvedUnloadingSiteId =
-                      await _reconcileUnloadingFeedEntry(
+                      await reconcileUnloadingFeedEntry(
                         batch: editBatch,
                         recordId: ref.id,
                         oldSiteId: data['unloadingSiteId'] as String?,
@@ -14310,6 +14495,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
                         sourceType: data['isManualEntry'] == true
                             ? 'manual_report'
                             : 'work_record',
+                        sourceRef: ref,
                       );
                   editBatch.update(ref, {
                     'siteName': siteNameController.text.trim(),
@@ -14332,7 +14518,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
                     'cubeCount': cubeController.text.trim(),
                     'loadType': editedLoadType,
                   });
-                  await editBatch.commit();
+                  await commitWithUnloadingFeed(editBatch);
 
                   // Sync the edit back to the same Sheet row (update-in-place
                   // via recordId) instead of appending a duplicate. Column
@@ -14527,7 +14713,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
                   (selectedUnloadingSiteName ?? '').trim();
               String? resolvedUnloadingSiteId;
               if (trimmedUnloadingSiteName.isNotEmpty) {
-                resolvedUnloadingSiteId = await _reconcileUnloadingFeedEntry(
+                resolvedUnloadingSiteId = await reconcileUnloadingFeedEntry(
                   batch: addBatch,
                   recordId: newReportRef.id,
                   oldSiteId: null,
@@ -14541,6 +14727,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
                   // moment it was digitized is the closest thing available.
                   time: FieldValue.serverTimestamp(),
                   sourceType: 'manual_report',
+                  sourceRef: newReportRef,
                 );
               }
               addBatch.set(newReportRef, {
@@ -14568,7 +14755,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
                 'createdAt': FieldValue.serverTimestamp(),
                 'isManualEntry': true,
               });
-              await addBatch.commit();
+              await commitWithUnloadingFeed(addBatch);
 
               if (dialogContext.mounted) {
                 Navigator.pop(dialogContext);
@@ -15101,7 +15288,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
           snapData['unloadingSiteName'] as String?,
         );
         if (siteId != null) {
-          _stageUnloadingFeedDelete(
+          stageUnloadingFeedDelete(
             batch: deleteBatch,
             siteId: siteId,
             recordId: ref.id,
@@ -15109,7 +15296,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
         }
       }
       deleteBatch.delete(ref);
-      await deleteBatch.commit();
+      await commitWithUnloadingFeed(deleteBatch);
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -15174,7 +15361,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
       // write only, the site itself isn't changing, so this just refreshes
       // 'time' to the real (manual) completion moment.
       final completeBatch = FirebaseFirestore.instance.batch();
-      await _reconcileUnloadingFeedEntry(
+      await reconcileUnloadingFeedEntry(
         batch: completeBatch,
         recordId: ref.id,
         oldSiteId: data['unloadingSiteId'] as String?,
@@ -15185,6 +15372,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
         date: (data['date'] ?? '').toString(),
         time: FieldValue.serverTimestamp(),
         sourceType: 'work_record',
+        sourceRef: ref,
       );
       completeBatch.update(ref, {
         'isCompleted': true,
@@ -15193,7 +15381,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
         'manuallyCompleted': true,
         'completedByName': currentUserName,
       });
-      await completeBatch.commit();
+      await commitWithUnloadingFeed(completeBatch);
 
       final merged = {...data, 'isCompleted': true, 'isVerified': true};
       final syncRow = [
@@ -18480,7 +18668,7 @@ class _ManagementSiteReportsScreenState
                   final trimmedUnloadingSiteName = unloadingSiteName.trim();
                   final editBatch = _db.batch();
                   final resolvedUnloadingSiteId =
-                      await _reconcileUnloadingFeedEntry(
+                      await reconcileUnloadingFeedEntry(
                         batch: editBatch,
                         recordId: ref.id,
                         oldSiteId: data['unloadingSiteId'] as String?,
@@ -18496,6 +18684,7 @@ class _ManagementSiteReportsScreenState
                         sourceType: data['isManualEntry'] == true
                             ? 'manual_report'
                             : 'work_record',
+                        sourceRef: ref,
                       );
                   editBatch.update(ref, {
                     'siteName': siteNameController.text.trim(),
@@ -18518,7 +18707,7 @@ class _ManagementSiteReportsScreenState
                     'cubeCount': cubeController.text.trim(),
                     'loadType': editedLoadType,
                   });
-                  await editBatch.commit();
+                  await commitWithUnloadingFeed(editBatch);
 
                   // Sync the edit back to the same Sheet row (update-in-place
                   // via recordId) instead of appending a duplicate. Column
@@ -18713,7 +18902,7 @@ class _ManagementSiteReportsScreenState
                   (selectedUnloadingSiteName ?? '').trim();
               String? resolvedUnloadingSiteId;
               if (trimmedUnloadingSiteName.isNotEmpty) {
-                resolvedUnloadingSiteId = await _reconcileUnloadingFeedEntry(
+                resolvedUnloadingSiteId = await reconcileUnloadingFeedEntry(
                   batch: addBatch,
                   recordId: newReportRef.id,
                   oldSiteId: null,
@@ -18727,6 +18916,7 @@ class _ManagementSiteReportsScreenState
                   // moment it was digitized is the closest thing available.
                   time: FieldValue.serverTimestamp(),
                   sourceType: 'manual_report',
+                  sourceRef: newReportRef,
                 );
               }
               addBatch.set(newReportRef, {
@@ -18754,7 +18944,7 @@ class _ManagementSiteReportsScreenState
                 'createdAt': FieldValue.serverTimestamp(),
                 'isManualEntry': true,
               });
-              await addBatch.commit();
+              await commitWithUnloadingFeed(addBatch);
 
               if (dialogContext.mounted) {
                 Navigator.pop(dialogContext);
@@ -19309,7 +19499,7 @@ class _ManagementSiteReportsScreenState
           snapData['unloadingSiteName'] as String?,
         );
         if (siteId != null) {
-          _stageUnloadingFeedDelete(
+          stageUnloadingFeedDelete(
             batch: deleteBatch,
             siteId: siteId,
             recordId: ref.id,
@@ -19317,7 +19507,7 @@ class _ManagementSiteReportsScreenState
         }
       }
       deleteBatch.delete(ref);
-      await deleteBatch.commit();
+      await commitWithUnloadingFeed(deleteBatch);
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -19381,7 +19571,7 @@ class _ManagementSiteReportsScreenState
       // write only, the site itself isn't changing, so this just refreshes
       // 'time' to the real (manual) completion moment.
       final completeBatch = _db.batch();
-      await _reconcileUnloadingFeedEntry(
+      await reconcileUnloadingFeedEntry(
         batch: completeBatch,
         recordId: ref.id,
         oldSiteId: data['unloadingSiteId'] as String?,
@@ -19392,6 +19582,7 @@ class _ManagementSiteReportsScreenState
         date: (data['date'] ?? '').toString(),
         time: FieldValue.serverTimestamp(),
         sourceType: 'work_record',
+        sourceRef: ref,
       );
       completeBatch.update(ref, {
         'isCompleted': true,
@@ -19400,7 +19591,7 @@ class _ManagementSiteReportsScreenState
         'manuallyCompleted': true,
         'completedByName': currentUserName,
       });
-      await completeBatch.commit();
+      await commitWithUnloadingFeed(completeBatch);
 
       final merged = {...data, 'isCompleted': true, 'isVerified': true};
       final syncRow = [
@@ -21644,7 +21835,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
     if (isLoadingCategory &&
         unloadingSiteName != null &&
         unloadingSiteName.trim().isNotEmpty) {
-      resolvedUnloadingSiteId = await _reconcileUnloadingFeedEntry(
+      resolvedUnloadingSiteId = await reconcileUnloadingFeedEntry(
         batch: batch,
         recordId: newRef.id,
         oldSiteId: null,
@@ -21654,6 +21845,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
         date: dateString,
         time: FieldValue.serverTimestamp(),
         sourceType: 'work_record',
+        sourceRef: newRef,
       );
     }
 
@@ -21695,7 +21887,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
       'siteName': widget.siteName,
       'supervisorName': widget.supervisorName,
     });
-    await batch.commit();
+    await commitWithUnloadingFeed(batch);
     return newRef;
   }
 
@@ -22339,7 +22531,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
       // 'time' to the real completion moment instead of the load-start one
       // staged when the record was created.
       final completeBatch = FirebaseFirestore.instance.batch();
-      await _reconcileUnloadingFeedEntry(
+      await reconcileUnloadingFeedEntry(
         batch: completeBatch,
         recordId: recordId,
         oldSiteId: data['unloadingSiteId'] as String?,
@@ -22350,6 +22542,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
         date: (data['date'] ?? '').toString(),
         time: FieldValue.serverTimestamp(),
         sourceType: 'work_record',
+        sourceRef: _recordsRef.doc(recordId),
       );
       completeBatch.update(_recordsRef.doc(recordId), {
         'status': 'paused',
@@ -22359,7 +22552,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
         'loadCompletedAt': FieldValue.serverTimestamp(),
         'isCompleted': true,
       });
-      await completeBatch.commit();
+      await commitWithUnloadingFeed(completeBatch);
 
       final updatedDoc = await _recordsRef.doc(recordId).get();
       final updatedData = updatedDoc.data() as Map<String, dynamic>;
@@ -29743,16 +29936,20 @@ class AutoArrivalDetectionService {
         }
 
         final completionBatch = FirebaseFirestore.instance.batch();
-        final resolvedSiteId = await _reconcileUnloadingFeedEntry(
+        final resolvedSiteId = await reconcileUnloadingFeedEntry(
           batch: completionBatch,
           recordId: loadDoc.id,
           oldSiteId: loadData['unloadingSiteId'] as String?,
+          // Same as _completeLoadingRecord / Mark as Completed: the load's
+          // own stored Unloading Location id wins over a name re-lookup.
+          pickedSiteId: loadData['unloadingSiteId'] as String?,
           unloadingSiteName: siteName,
           billNumber: (loadData['billNumber'] ?? '').toString(),
           lorryNumber: truckNumber,
           date: (loadData['date'] ?? '').toString(),
           time: FieldValue.serverTimestamp(),
           sourceType: 'work_record',
+          sourceRef: loadDoc.reference,
         );
         completionBatch.update(loadDoc.reference, {
           'unloadingSiteName': siteName,
@@ -29765,7 +29962,7 @@ class AutoArrivalDetectionService {
           // reviewing and ticking Verified manually.
           'isVerified': true,
         });
-        await completionBatch.commit();
+        await commitWithUnloadingFeed(completionBatch);
         // Confirms the write itself actually completed, under the same
         // [COMPANY_CHECK_V2] filter already used for this whole
         // investigation — if "MATCH - Will Complete" printed above but this
@@ -33403,13 +33600,160 @@ class _TechnicalHomeScreenState extends State<TechnicalHomeScreen> {
 // forward-compatible first choice in case a future change starts saving it,
 // but in the current data it is always null and the name fallback is what
 // actually runs for every existing record.
+// ---- Site display name (shared) ----
+// One place that turns a site id into what a person should read: the sites
+// doc's `name` (trimmed), else a denormalized name stored elsewhere (e.g. a
+// feed doc's unloadingSiteName), never the raw doc id as primary text.
+// While the doc is loading -> "Loading..."; no doc / no name -> "Site not
+// found" (the id is only ever shown as a small caption, see SiteNameLabel).
+enum SiteNameStatus { loading, found, notFound }
+
+class SiteNameInfo {
+  final String siteId;
+  final SiteNameStatus status;
+  final String name;
+  const SiteNameInfo(this.siteId, this.status, this.name);
+
+  String get primary => switch (status) {
+        SiteNameStatus.loading => 'Loading...',
+        SiteNameStatus.found => name,
+        SiteNameStatus.notFound => 'Site not found',
+      };
+}
+
+const String kSiteNotFoundLabel = 'Site not found';
+
+SiteNameInfo resolveSiteName({
+  required String siteId,
+  required bool loaded,
+  Map<String, dynamic>? siteData,
+  String? fallbackName,
+}) {
+  final docName = (siteData?['name'] ?? '').toString().trim();
+  if (docName.isNotEmpty) return SiteNameInfo(siteId, SiteNameStatus.found, docName);
+  final fb = (fallbackName ?? '').trim();
+  if (fb.isNotEmpty) return SiteNameInfo(siteId, SiteNameStatus.found, fb);
+  if (!loaded) return SiteNameInfo(siteId, SiteNameStatus.loading, '');
+  return SiteNameInfo(siteId, SiteNameStatus.notFound, '');
+}
+
+String siteDisplayName({
+  required String siteId,
+  required bool loaded,
+  Map<String, dynamic>? siteData,
+  String? fallbackName,
+}) =>
+    resolveSiteName(
+      siteId: siteId,
+      loaded: loaded,
+      siteData: siteData,
+      fallbackName: fallbackName,
+    ).primary;
+
+// Name as primary text; for a missing site, "Site not found" plus the id
+// as a small grey caption.
+class SiteNameLabel extends StatelessWidget {
+  final SiteNameInfo info;
+  final TextStyle? style;
+  final Color? captionColor;
+  const SiteNameLabel(this.info, {super.key, this.style, this.captionColor});
+
+  @override
+  Widget build(BuildContext context) {
+    final primary = Text(
+      info.primary,
+      key: ValueKey('site-name-${info.siteId}'),
+      style: style,
+      overflow: TextOverflow.ellipsis,
+    );
+    if (info.status != SiteNameStatus.notFound) return primary;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        primary,
+        Text(
+          'id: ${info.siteId}',
+          key: ValueKey('site-id-caption-${info.siteId}'),
+          style: TextStyle(fontSize: 10, color: captionColor ?? Colors.grey[600]),
+          overflow: TextOverflow.ellipsis,
+        ),
+      ],
+    );
+  }
+}
+
+// ---- Arrival ("Received") marks on unloading_feed/{siteId}/loads/{id} ----
+// Only these four fields; every feed rewrite merges and never sets them, so
+// a mark survives edits / completion / GPS auto-complete / Rebuild / Fix
+// missing. (Moving a load to a DIFFERENT unloading site deletes the old
+// site's doc, mark included — the new site has not received it.)
+const List<String> kFeedReceivedFields = [
+  'received',
+  'receivedAt',
+  'receivedByUid',
+  'receivedByName',
+];
+
+Map<String, dynamic> feedReceivedUpdate({
+  required bool received,
+  required String uid,
+  required String name,
+}) =>
+    received
+        ? {
+            'received': true,
+            'receivedAt': FieldValue.serverTimestamp(),
+            'receivedByUid': uid,
+            'receivedByName': name,
+          }
+        : {
+            'received': false,
+            'receivedAt': null,
+            'receivedByUid': null,
+            'receivedByName': null,
+          };
+
+// update() (never create): only an existing feed doc can be marked.
+Future<void> setFeedLoadReceived({
+  required DocumentReference ref,
+  required bool received,
+  required String uid,
+  required String name,
+}) =>
+    ref.update(feedReceivedUpdate(received: received, uid: uid, name: name));
+
+String feedMarkErrorMessage(Object e) {
+  if (e is FirebaseException && e.code == 'permission-denied') {
+    return 'Permission denied — marking arrivals is not allowed by the '
+        'Firestore rules yet. Please tell the admin.';
+  }
+  return 'Could not save: ${e is FirebaseException ? e.code : e}';
+}
+
+// The unloading_site account for its OWN assigned sites; admin / owner for
+// any. Every other role is read-only.
+bool canMarkFeedArrival({
+  required String? role,
+  required String siteId,
+  required List<String> assignedSiteIds,
+}) =>
+    role == 'admin' ||
+    role == 'owner' ||
+    (role == 'unloading_site' && assignedSiteIds.contains(siteId));
+
 class UnloadingSiteViewerScreen extends StatefulWidget {
   final String name;
   final List<String> unloadingSiteIds;
+  // Test seams only — production call sites omit them.
+  final FirebaseFirestore? firestoreOverride;
+  final String? currentUidOverride;
   const UnloadingSiteViewerScreen({
     super.key,
     required this.name,
     required this.unloadingSiteIds,
+    this.firestoreOverride,
+    this.currentUidOverride,
   });
 
   @override
@@ -33427,6 +33771,77 @@ class _UnloadingSiteViewerScreenState
   int _pageSize = 25;
   int _page = 0;
   String _filterSig = '';
+  // Display-only: serial numbers follow the current row order.
+  bool _newestFirst = true;
+  String _receivedFilter = 'all'; // all | received | not_received
+  String? _role;
+  // The signed-in account's own users/{uid}.unloadingSiteIds (what the
+  // rules check) — used for the mark permission instead of the widget list.
+  List<String>? _myAssignedSiteIds;
+  // Feed doc path -> requested value, from the tap until the feed snapshot
+  // shows that value (double-tap guard; also no optimistic UI).
+  final Map<String, bool> _marking = {};
+  // Last confirmed change per row: a second tap within this window (e.g. a
+  // double tap) is ignored instead of immediately undoing the first.
+  final Map<String, DateTime> _lastMarkAt = {};
+  static const Duration _markCooldown = Duration(milliseconds: 600);
+
+  String? get _uid => widget.currentUidOverride ?? FirebaseAuth.instance.currentUser?.uid;
+
+  Future<void> _loadRole() async {
+    final uid = _uid;
+    if (uid == null) return;
+    try {
+      final doc = await _db.collection('users').doc(uid).get();
+      if (mounted) {
+        setState(() {
+          _role = doc.data()?['role'] as String?;
+          _myAssignedSiteIds = (doc.data()?['unloadingSiteIds'] as List?)
+              ?.map((e) => e.toString())
+              .toList();
+        });
+      }
+    } catch (e) {
+      debugPrint('[UnloadingSiteViewer] role read failed: $e');
+    }
+  }
+
+  bool _canMark(QueryDocumentSnapshot doc) => canMarkFeedArrival(
+        role: _role,
+        siteId: doc.reference.parent.parent?.id ?? '',
+        assignedSiteIds: _myAssignedSiteIds ?? const [],
+      );
+
+  Future<void> _toggleReceived(QueryDocumentSnapshot doc, bool received) async {
+    final path = doc.reference.path;
+    final uid = _uid;
+    if (_marking.containsKey(path) || uid == null || !_canMark(doc)) return;
+    // Latest known value of this row (the tapped widget may be a frame old).
+    final latest = _docsBySite.values
+        .expand((d) => d)
+        .where((d) => d.reference.path == path)
+        .map((d) => (d.data() as Map<String, dynamic>)['received'] == true)
+        .firstOrNull;
+    if (latest == received) return;
+    final last = _lastMarkAt[path];
+    if (last != null && DateTime.now().difference(last) < _markCooldown) return;
+    setState(() => _marking[path] = received);
+    try {
+      // No optimistic UI: the tick follows the feed snapshot once the
+      // write succeeds; _marking is cleared there (see _subscribeAll).
+      await setFeedLoadReceived(ref: doc.reference, received: received, uid: uid, name: widget.name);
+      _lastMarkAt[path] = DateTime.now();
+    } catch (e) {
+      if (mounted) setState(() => _marking.remove(path));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          key: const ValueKey('unloading-viewer-mark-error'),
+          content: Text(feedMarkErrorMessage(e)),
+          backgroundColor: Colors.red[700],
+        ));
+      }
+    }
+  }
 
   // One subscription per assigned site (unloading_feed/{siteId}/loads),
   // re-created only when the date-range key actually changes — see
@@ -33441,6 +33856,44 @@ class _UnloadingSiteViewerScreenState
   final Map<String, List<QueryDocumentSnapshot>> _docsBySite = {};
   final Map<String, String> _siteNameById = {};
   String? _subscribedRangeKey;
+  // sites/{id} docs for the header's site NAMES (sites is readable by every
+  // signed-in user). Before this the header fell back to the raw doc id
+  // whenever the feed had no docs yet.
+  final Map<String, StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>> _siteSubs = {};
+  final Map<String, Map<String, dynamic>?> _siteDocs = {};
+  // Feed read errors (e.g. permission-denied) per site — shown, not hidden
+  // behind "No loads recorded".
+  final Map<String, Object> _feedErrors = {};
+
+  FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
+
+  void _subscribeSiteNames() {
+    for (final sub in _siteSubs.values) {
+      sub.cancel();
+    }
+    _siteSubs.clear();
+    _siteDocs.clear();
+    for (final siteId in widget.unloadingSiteIds) {
+      _siteSubs[siteId] = _db.collection('sites').doc(siteId).snapshots().listen(
+        (doc) {
+          _siteDocs[siteId] = doc.exists ? doc.data() : null;
+          if (mounted) setState(() {});
+        },
+        onError: (Object e) {
+          debugPrint('[UnloadingSiteViewer] sites/$siteId read failed: $e');
+          _siteDocs[siteId] = null;
+          if (mounted) setState(() {});
+        },
+      );
+    }
+  }
+
+  SiteNameInfo _siteInfo(String siteId) => resolveSiteName(
+        siteId: siteId,
+        loaded: _siteDocs.containsKey(siteId),
+        siteData: _siteDocs[siteId],
+        fallbackName: _siteNameById[siteId],
+      );
 
   String _ymd(DateTime d) =>
       '${d.year.toString().padLeft(4, '0')}-'
@@ -33453,7 +33906,19 @@ class _UnloadingSiteViewerScreenState
   @override
   void initState() {
     super.initState();
+    _subscribeSiteNames();
     _subscribeAll();
+    _loadRole();
+  }
+
+  @override
+  void didUpdateWidget(covariant UnloadingSiteViewerScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.unloadingSiteIds.join('|') != widget.unloadingSiteIds.join('|')) {
+      _subscribeSiteNames();
+      _subscribedRangeKey = null;
+      _subscribeAll();
+    }
   }
 
   void _subscribeAll() {
@@ -33470,9 +33935,10 @@ class _UnloadingSiteViewerScreenState
     }
     _subscriptions.clear();
     _docsBySite.clear();
+    _feedErrors.clear();
 
     for (final siteId in widget.unloadingSiteIds) {
-      Query q = FirebaseFirestore.instance
+      Query q = _db
           .collection('unloading_feed')
           .doc(siteId)
           .collection('loads')
@@ -33481,13 +33947,31 @@ class _UnloadingSiteViewerScreenState
         q = q.where('date', isLessThanOrEqualTo: end);
       }
       q = q.orderBy('date', descending: true);
+      // Feed 'date' is always a string: every writer passes it through
+      // unloadingFeedDateKey ('yyyy-MM-dd'); older docs may hold a
+      // stringified "Timestamp(seconds=...)", which this string range still
+      // returns (with no end date) and the table normalises for display.
       _subscriptions[siteId] = q.snapshots().listen((snapshot) {
         _docsBySite[siteId] = snapshot.docs;
+        _feedErrors.remove(siteId);
+        for (final doc in snapshot.docs) {
+          final pending = _marking[doc.reference.path];
+          if (pending != null &&
+              ((doc.data() as Map<String, dynamic>)['received'] == true) == pending) {
+            _marking.remove(doc.reference.path);
+          }
+        }
         for (final doc in snapshot.docs) {
           final data = doc.data() as Map<String, dynamic>;
           final name = (data['unloadingSiteName'] ?? '').toString();
           if (name.isNotEmpty) _siteNameById[siteId] = name;
         }
+        if (mounted) setState(() {});
+      }, onError: (Object e) {
+        // Previously unhandled: a denied read left the screen on "No loads
+        // recorded" with no hint why.
+        debugPrint('[UnloadingSiteViewer] unloading_feed/$siteId/loads read failed: $e');
+        _feedErrors[siteId] = e;
         if (mounted) setState(() {});
       });
     }
@@ -33496,6 +33980,9 @@ class _UnloadingSiteViewerScreenState
   @override
   void dispose() {
     for (final sub in _subscriptions.values) {
+      sub.cancel();
+    }
+    for (final sub in _siteSubs.values) {
       sub.cancel();
     }
     _billNumberController.dispose();
@@ -33535,17 +34022,63 @@ class _UnloadingSiteViewerScreenState
     return '$hour:$minute $period';
   }
 
+  Widget _receivedCell(QueryDocumentSnapshot doc, Map<String, dynamic> data) {
+    final received = data['received'] == true;
+    final busy = _marking.containsKey(doc.reference.path);
+    final by = (data['receivedByName'] ?? '').toString();
+    final caption = received
+        ? 'Received ✓ ${data['receivedAt'] is Timestamp ? _formatTime(data['receivedAt']) : ''}'
+            '${by.isEmpty ? '' : ' $by'}'
+        : '';
+    final mark = _canMark(doc)
+        ? (busy
+            ? const SizedBox(
+                width: 40,
+                height: 40,
+                child: Padding(
+                  padding: EdgeInsets.all(11),
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              )
+            : Checkbox(
+                key: ValueKey('unloading-viewer-received-${doc.id}'),
+                value: received,
+                onChanged: (v) => _toggleReceived(doc, v ?? false),
+              ))
+        : Icon(
+            received ? Icons.check_circle : Icons.remove,
+            key: ValueKey('unloading-viewer-received-ro-${doc.id}'),
+            size: 18,
+            color: received ? Colors.green[700] : Colors.grey,
+          );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        mark,
+        if (caption.isNotEmpty)
+          Text(
+            caption,
+            key: ValueKey('unloading-viewer-received-caption-${doc.id}'),
+            style: TextStyle(fontSize: 11, color: Colors.green[800]),
+          ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final myLabels = widget.unloadingSiteIds
-        .map((id) => _siteNameById[id] ?? id)
-        .toList();
+    final siteInfos = widget.unloadingSiteIds.map(_siteInfo).toList();
+    String feedErrorText(String siteId, Object e) {
+      final code = e is FirebaseException ? e.code : e.toString();
+      return 'Could not load loads for ${_siteInfo(siteId).primary} '
+          '(unloading_feed/$siteId/loads): $code';
+    }
     final allDocs = _docsBySite.values.expand((docs) => docs).toList()
       ..sort((a, b) {
         final ad = a.data() as Map<String, dynamic>;
         final bd = b.data() as Map<String, dynamic>;
-        final dateCompare = (bd['date'] ?? '').toString().compareTo(
-          (ad['date'] ?? '').toString(),
+        final dateCompare = unloadingFeedDateKey(bd['date']).compareTo(
+          unloadingFeedDateKey(ad['date']),
         );
         if (dateCompare != 0) return dateCompare;
         final at = ad['time'];
@@ -33553,6 +34086,15 @@ class _UnloadingSiteViewerScreenState
         if (at is Timestamp && bt is Timestamp) return bt.compareTo(at);
         return 0;
       });
+    if (!_newestFirst) {
+      final reversed = allDocs.reversed.toList();
+      allDocs
+        ..clear()
+        ..addAll(reversed);
+    }
+    bool isReceived(QueryDocumentSnapshot d) =>
+        (d.data() as Map<String, dynamic>)['received'] == true;
+    final receivedCount = allDocs.where(isReceived).length;
 
     final billQuery = _billNumberFilter.trim().toLowerCase();
     final lorryQuery = _lorryNumberFilter.trim().toLowerCase();
@@ -33566,10 +34108,13 @@ class _UnloadingSiteViewerScreenState
         final lorry = (data['lorryNumber'] ?? '').toString().toLowerCase();
         if (!lorry.contains(lorryQuery)) return false;
       }
+      if (_receivedFilter == 'received' && !isReceived(doc)) return false;
+      if (_receivedFilter == 'not_received' && isReceived(doc)) return false;
       return true;
     }).toList();
 
-    final sig = '$_billNumberFilter|$_lorryNumberFilter|$_pageSize';
+    final sig =
+        '$_billNumberFilter|$_lorryNumberFilter|$_pageSize|$_receivedFilter|$_newestFirst';
     if (sig != _filterSig) {
       _filterSig = sig;
       _page = 0;
@@ -33602,12 +34147,72 @@ class _UnloadingSiteViewerScreenState
             padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
             child: Align(
               alignment: Alignment.centerLeft,
-              child: Text(
-                'Site: ${myLabels.isEmpty ? '-' : myLabels.join(', ')}',
-                style: const TextStyle(fontWeight: FontWeight.bold),
+              child: Wrap(
+                key: const ValueKey('unloading-viewer-sites'),
+                spacing: 12,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.start,
+                children: [
+                  const Text('Site:', style: TextStyle(fontWeight: FontWeight.bold)),
+                  if (siteInfos.isEmpty)
+                    const Text('-', style: TextStyle(fontWeight: FontWeight.bold)),
+                  for (final info in siteInfos)
+                    SiteNameLabel(info, style: const TextStyle(fontWeight: FontWeight.bold)),
+                ],
               ),
             ),
           ),
+          for (final entry in _feedErrors.entries)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+              child: Row(
+                key: ValueKey('unloading-viewer-feed-error-${entry.key}'),
+                children: [
+                  Icon(Icons.error_outline, size: 16, color: Colors.red[700]),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      feedErrorText(entry.key, entry.value),
+                      style: TextStyle(fontSize: 12, color: Colors.red[700]),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (widget.unloadingSiteIds.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    'Total loads: ${allDocs.length} · Received $receivedCount / ${allDocs.length}',
+                    key: const ValueKey('unloading-viewer-counts'),
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  for (final f in const [
+                    ('all', 'All'),
+                    ('received', 'Received'),
+                    ('not_received', 'Not received'),
+                  ])
+                    ChoiceChip(
+                      key: ValueKey('unloading-viewer-filter-${f.$1}'),
+                      label: Text(f.$2),
+                      selected: _receivedFilter == f.$1,
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => setState(() => _receivedFilter = f.$1),
+                    ),
+                  TextButton.icon(
+                    key: const ValueKey('unloading-viewer-sort'),
+                    onPressed: () => setState(() => _newestFirst = !_newestFirst),
+                    icon: Icon(_newestFirst ? Icons.arrow_downward : Icons.arrow_upward, size: 16),
+                    label: Text(_newestFirst ? 'Newest first' : 'Oldest first'),
+                  ),
+                ],
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.all(12),
             child: Wrap(
@@ -33682,7 +34287,12 @@ class _UnloadingSiteViewerScreenState
                 ? Center(
                     child: Text(
                       allDocs.isEmpty
-                          ? 'No loads recorded for this period.'
+                          ? (_feedErrors.isNotEmpty
+                              ? 'Loads could not be loaded — see the error above.'
+                              : 'No loads recorded for this period '
+                                  '(${_dateRange == null ? 'last 30 days' : '${_ymd(_dateRange!.start)} - ${_ymd(_dateRange!.end)}'}).\n'
+                                  'Pick a wider date range, or ask the admin to run '
+                                  'Unloading Feed Check for this site.')
                           : 'No matching loads.',
                     ),
                   )
@@ -33693,7 +34303,17 @@ class _UnloadingSiteViewerScreenState
                           child: SingleChildScrollView(
                             scrollDirection: Axis.horizontal,
                             child: DataTable(
+                              dataRowMinHeight: 48,
+                              dataRowMaxHeight: 60,
                               columns: const [
+                                DataColumn(
+                                  label: Text(
+                                    'No.',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
                                 DataColumn(
                                   label: Text(
                                     'Bill Number',
@@ -33726,18 +34346,40 @@ class _UnloadingSiteViewerScreenState
                                     ),
                                   ),
                                 ),
+                                DataColumn(
+                                  label: Text(
+                                    'Received',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
                               ],
-                              rows: pageDocs.map((doc) {
+                              rows: pageDocs.asMap().entries.map((entry) {
+                                final doc = entry.value;
                                 final data = doc.data() as Map<String, dynamic>;
                                 return DataRow(
+                                  key: ValueKey('unloading-viewer-row-${doc.id}'),
                                   cells: [
+                                    // Display-only serial: page offset + row
+                                    // position (follows sort / filters).
+                                    DataCell(
+                                      Text(
+                                        '${pageStart + entry.key + 1}',
+                                        key: ValueKey('unloading-viewer-serial-${doc.id}'),
+                                      ),
+                                    ),
                                     DataCell(
                                       Text(
                                         (data['billNumber'] ?? '-').toString(),
                                       ),
                                     ),
                                     DataCell(
-                                      Text((data['date'] ?? '-').toString()),
+                                      Text(
+                                        data['date'] == null
+                                            ? '-'
+                                            : unloadingFeedDateKey(data['date']),
+                                      ),
                                     ),
                                     DataCell(Text(_formatTime(data['time']))),
                                     DataCell(
@@ -33745,6 +34387,7 @@ class _UnloadingSiteViewerScreenState
                                         (data['lorryNumber'] ?? '-').toString(),
                                       ),
                                     ),
+                                    DataCell(_receivedCell(doc, data)),
                                   ],
                                 );
                               }).toList(),
@@ -33757,8 +34400,11 @@ class _UnloadingSiteViewerScreenState
                           horizontal: 12,
                           vertical: 8,
                         ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.end,
+                        // Wrap (was Row): the controls are ~520px wide and
+                        // overflowed on a phone.
+                        child: Wrap(
+                          alignment: WrapAlignment.end,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             const Text('Rows per page: '),
                             DropdownButton<int>(
@@ -77783,7 +78429,7 @@ Future<void> showRouteDistanceNotConfiguredDialog(BuildContext context) {
 // Every place that creates/edits/deletes a load (work_records doc or
 // manual_site_reports doc) stages a matching write/delete on this
 // collection in the SAME WriteBatch as the real write, via
-// _reconcileUnloadingFeedEntry/_stageUnloadingFeedDelete below — see each
+// reconcileUnloadingFeedEntry/stageUnloadingFeedDelete below — see each
 // call site for the file:line list in the task summary.
 
 // Cached sites name(lowercase, trimmed) -> id index. Every current
@@ -77793,66 +78439,214 @@ Future<void> showRouteDistanceNotConfiguredDialog(BuildContext context) {
 // the only way most call sites can recover an id at all. Short TTL (not
 // one-shot) so a site rename mid-session is picked up without an app
 // restart, without re-querying on every single save.
-Map<String, String>? _unloadingSitesNameIndexCache;
-DateTime? _unloadingSitesNameIndexCachedAt;
+// ---- Site resolution (ONE function for every feed write / delete / tool) ----
+// Name match is trim + collapse inner spaces + case-insensitive. Duplicate
+// names: unloading-capable sites (canBeUnloadingSite != false) win over
+// loading-only ones; if several remain, the highest doc id wins (the same
+// one the old name index picked, so existing feed docs stay where they are)
+// and the result is flagged 'duplicate_name' so callers can warn.
+String normalizeSiteName(String? name) =>
+    (name ?? '').trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
 
-Future<Map<String, String>> _unloadingSitesNameIndex() async {
-  final now = DateTime.now();
-  if (_unloadingSitesNameIndexCache != null &&
-      _unloadingSitesNameIndexCachedAt != null &&
-      now.difference(_unloadingSitesNameIndexCachedAt!) <
-          const Duration(minutes: 5)) {
-    return _unloadingSitesNameIndexCache!;
-  }
-  final snap = await FirebaseFirestore.instance.collection('sites').get();
-  final index = <String, String>{};
-  for (final doc in snap.docs) {
-    final name = (doc.data()['name'] ?? '').toString().trim().toLowerCase();
-    if (name.isNotEmpty) index[name] = doc.id;
-  }
-  _unloadingSitesNameIndexCache = index;
-  _unloadingSitesNameIndexCachedAt = now;
-  return index;
+class UnloadingSiteResolution {
+  // ok | picked_id | duplicate_name | no_site_name | site_not_found
+  final String reason;
+  final String? siteId;
+  final List<String> candidateIds;
+  const UnloadingSiteResolution(this.reason, this.siteId, [this.candidateIds = const []]);
+  bool get resolved => siteId != null;
+  bool get isDuplicate => reason == 'duplicate_name';
 }
 
-// Prefers an already-known id (when a caller kept the picker's own id)
-// over a name lookup, which is the only path every existing call site has
-// today.
-Future<String?> _resolveUnloadingSiteId(
+UnloadingSiteResolution resolveUnloadingSiteByName(
+  String? name,
+  Iterable<({String id, Map<String, dynamic> data})> sites,
+) {
+  final key = normalizeSiteName(name);
+  if (key.isEmpty) return const UnloadingSiteResolution('no_site_name', null);
+  final matches = [
+    for (final s in sites)
+      if (normalizeSiteName((s.data['name'] ?? '').toString()) == key) s,
+  ];
+  if (matches.isEmpty) return const UnloadingSiteResolution('site_not_found', null);
+  if (matches.length == 1) {
+    return UnloadingSiteResolution('ok', matches.single.id, [matches.single.id]);
+  }
+  final unloading = matches.where((s) => s.data['canBeUnloadingSite'] != false).toList();
+  final pool = unloading.isNotEmpty ? unloading : matches;
+  final ids = pool.map((s) => s.id).toList()..sort();
+  final allIds = matches.map((s) => s.id).toList()..sort();
+  if (pool.length == 1) return UnloadingSiteResolution('ok', ids.single, allIds);
+  return UnloadingSiteResolution('duplicate_name', ids.last, allIds);
+}
+
+// Short-TTL sites cache per Firestore instance (a rename mid-session is
+// picked up within 5 minutes without re-reading on every save).
+final Map<int, ({DateTime at, List<({String id, Map<String, dynamic> data})> sites})>
+    _unloadingSitesCache = {};
+
+Future<List<({String id, Map<String, dynamic> data})>> unloadingSitesSnapshot(
+    {FirebaseFirestore? db, bool forceRefresh = false}) async {
+  final firestore = db ?? FirebaseFirestore.instance;
+  final key = identityHashCode(firestore);
+  final cached = _unloadingSitesCache[key];
+  if (!forceRefresh &&
+      cached != null &&
+      DateTime.now().difference(cached.at) < const Duration(minutes: 5)) {
+    return cached.sites;
+  }
+  final snap = await firestore.collection('sites').get();
+  final sites = [for (final d in snap.docs) (id: d.id, data: d.data())];
+  _unloadingSitesCache[key] = (at: DateTime.now(), sites: sites);
+  return sites;
+}
+
+// Prefers an already-known id (a picker that kept its own id, or the
+// record's stored unloadingSiteId) over a name lookup.
+Future<UnloadingSiteResolution> resolveUnloadingSite({
   String? pickedId,
   String? unloadingSiteName,
-) async {
-  if (pickedId != null && pickedId.isNotEmpty) return pickedId;
-  final name = (unloadingSiteName ?? '').trim();
-  if (name.isEmpty) return null;
-  final index = await _unloadingSitesNameIndex();
-  return index[name.toLowerCase()];
+  FirebaseFirestore? db,
+}) async {
+  if (pickedId != null && pickedId.isNotEmpty) {
+    return UnloadingSiteResolution('picked_id', pickedId, [pickedId]);
+  }
+  if (normalizeSiteName(unloadingSiteName).isEmpty) {
+    return const UnloadingSiteResolution('no_site_name', null);
+  }
+  final res = resolveUnloadingSiteByName(unloadingSiteName, await unloadingSitesSnapshot(db: db));
+  if (res.isDuplicate) {
+    debugPrint(
+      '[unloading_feed] WARNING duplicate site name "$unloadingSiteName": '
+      '${res.candidateIds.join(', ')} — using ${res.siteId}. Rename one site.',
+    );
+  }
+  return res;
 }
 
-void _stageUnloadingFeedDelete({
-  required WriteBatch batch,
-  required String siteId,
-  required String recordId,
-}) {
-  final ref = FirebaseFirestore.instance
+Future<String?> _resolveUnloadingSiteId(
+  String? pickedId,
+  String? unloadingSiteName, {
+  FirebaseFirestore? db,
+}) async =>
+    (await resolveUnloadingSite(pickedId: pickedId, unloadingSiteName: unloadingSiteName, db: db))
+        .siteId;
+
+// Feed 'date' is always a 'yyyy-MM-dd' string (what the viewer's range
+// query compares). Accepts that, an unpadded 'yyyy-M-d', a Timestamp /
+// DateTime, or a Timestamp that a caller already .toString()-ed.
+String unloadingFeedDateKey(Object? date) {
+  String ymd(DateTime d) =>
+      '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+  if (date == null) return '';
+  if (date is Timestamp) return ymd(date.toDate());
+  if (date is DateTime) return ymd(date);
+  final s = date.toString().trim();
+  final m = RegExp(r'^(\d{4})-(\d{1,2})-(\d{1,2})').firstMatch(s);
+  if (m != null) {
+    return '${m[1]}-${m[2]!.padLeft(2, '0')}-${m[3]!.padLeft(2, '0')}';
+  }
+  final ts = RegExp(r'Timestamp\(seconds=(\d+)').firstMatch(s);
+  if (ts != null) {
+    return ymd(DateTime.fromMillisecondsSinceEpoch(int.parse(ts[1]!) * 1000));
+  }
+  return s;
+}
+
+// One planned feed write (data != null) or delete (data == null).
+class UnloadingFeedOp {
+  final String siteId;
+  final String recordId;
+  final Map<String, dynamic>? data;
+  const UnloadingFeedOp.set(this.siteId, this.recordId, Map<String, dynamic> this.data);
+  const UnloadingFeedOp.delete(this.siteId, this.recordId) : data = null;
+
+  DocumentReference<Map<String, dynamic>> ref(FirebaseFirestore db) => db
       .collection('unloading_feed')
       .doc(siteId)
       .collection('loads')
       .doc(recordId);
-  batch.delete(ref);
 }
 
-// The one function every load save/edit/complete path below calls. Stages
-// (on the given batch, never commits it) whatever the feed needs given the
-// record's OLD resolved site (null for a brand-new record) and its
-// CURRENT unloadingSiteName — deletes the old mirror doc first if the
-// record moved to a different site (or lost its site), then (merge-)sets
-// the new one if it still has one. Returns the resolved siteId so the
-// caller can also forward-fix unloadingSiteId onto the real record doc in
-// the same batch; returns null when there's no site, or the name can't be
-// resolved at all (logged via debugPrint — the real record's save is never
-// blocked by this).
-Future<String?> _reconcileUnloadingFeedEntry({
+class UnloadingFeedPlan {
+  final String? siteId;
+  final UnloadingSiteResolution resolution;
+  final List<UnloadingFeedOp> ops;
+  const UnloadingFeedPlan(this.siteId, this.resolution, this.ops);
+}
+
+// Plans (never writes) what the feed needs given the record's OLD resolved
+// site (null for a new record) and its CURRENT unloadingSiteName: delete the
+// old mirror if the record moved / lost its site, then (merge-)set the new.
+Future<UnloadingFeedPlan> planUnloadingFeedEntry({
+  required String recordId,
+  required String? oldSiteId,
+  String? pickedSiteId,
+  required String? unloadingSiteName,
+  String? billNumber,
+  String? lorryNumber,
+  required Object? date,
+  required dynamic time,
+  required String sourceType,
+  FirebaseFirestore? db,
+}) async {
+  final name = (unloadingSiteName ?? '').trim();
+  final res = name.isEmpty
+      ? const UnloadingSiteResolution('no_site_name', null)
+      : await resolveUnloadingSite(pickedId: pickedSiteId, unloadingSiteName: name, db: db);
+  final newSiteId = res.siteId;
+  final ops = <UnloadingFeedOp>[];
+  if (oldSiteId != null && oldSiteId.isNotEmpty && oldSiteId != newSiteId) {
+    ops.add(UnloadingFeedOp.delete(oldSiteId, recordId));
+  }
+  if (name.isNotEmpty && newSiteId == null) {
+    debugPrint(
+      '[unloading_feed] Could not resolve unloadingSiteId for site name '
+      '"$name" (record $recordId, source $sourceType, ${res.reason}) — feed '
+      'mirror not written. Admin: Rebuild Unloading Feed / Unloading Feed '
+      'Check once the site is registered.',
+    );
+  }
+  if (newSiteId != null) {
+    ops.add(UnloadingFeedOp.set(newSiteId, recordId, {
+      'billNumber': billNumber ?? '',
+      'lorryNumber': lorryNumber ?? '',
+      'date': unloadingFeedDateKey(date),
+      'time': time,
+      'unloadingSiteId': newSiteId,
+      'unloadingSiteName': name,
+      'sourceType': sourceType,
+      'updatedAt': FieldValue.serverTimestamp(),
+    }));
+  }
+  return UnloadingFeedPlan(newSiteId, res, ops);
+}
+
+// Feed ops waiting for their main batch to commit (see
+// commitWithUnloadingFeed). Keyed by the caller's WriteBatch.
+final Expando<List<({UnloadingFeedOp op, DocumentReference? source})>> _pendingUnloadingFeedOps =
+    Expando('pendingUnloadingFeedOps');
+
+void _queueFeedOps(WriteBatch batch, Iterable<UnloadingFeedOp> ops, DocumentReference? source) {
+  final list = _pendingUnloadingFeedOps[batch] ??= [];
+  list.addAll(ops.map((op) => (op: op, source: source)));
+}
+
+void stageUnloadingFeedDelete({
+  required WriteBatch batch,
+  required String siteId,
+  required String recordId,
+  DocumentReference? sourceRef,
+}) =>
+    _queueFeedOps(batch, [UnloadingFeedOp.delete(siteId, recordId)], sourceRef);
+
+// The one function every load save / edit / complete path calls. Plans the
+// feed change and QUEUES it on `batch`; the caller then commits with
+// commitWithUnloadingFeed(batch), which commits the real record first and
+// writes the feed afterwards in its own batch — a feed failure can no longer
+// fail (or roll back) the real save. Returns the resolved siteId so the
+// caller can forward-fix unloadingSiteId onto the real record.
+Future<String?> reconcileUnloadingFeedEntry({
   required WriteBatch batch,
   required String recordId,
   required String? oldSiteId,
@@ -77860,48 +78654,70 @@ Future<String?> _reconcileUnloadingFeedEntry({
   required String? unloadingSiteName,
   String? billNumber,
   String? lorryNumber,
-  required String? date,
+  required Object? date,
   required dynamic time,
   required String sourceType,
+  DocumentReference? sourceRef,
+  FirebaseFirestore? db,
 }) async {
-  final name = (unloadingSiteName ?? '').trim();
-  String? newSiteId;
-  if (name.isNotEmpty) {
-    newSiteId = await _resolveUnloadingSiteId(pickedSiteId, name);
+  final plan = await planUnloadingFeedEntry(
+    recordId: recordId,
+    oldSiteId: oldSiteId,
+    pickedSiteId: pickedSiteId,
+    unloadingSiteName: unloadingSiteName,
+    billNumber: billNumber,
+    lorryNumber: lorryNumber,
+    date: date,
+    time: time,
+    sourceType: sourceType,
+    db: db,
+  );
+  _queueFeedOps(batch, plan.ops, sourceRef);
+  return plan.siteId;
+}
+
+// Recent feed mirror failures on THIS device (debug / diagnostics aid).
+final ValueNotifier<List<String>> unloadingFeedSyncFailures = ValueNotifier(const []);
+
+// Commits the caller's real batch (errors propagate exactly as before), then
+// applies any queued feed ops in a separate batch. A feed failure is logged,
+// recorded in unloadingFeedSyncFailures, and flagged on the source record as
+// unloadingFeedSyncError (best effort) so the admin Unloading Feed Check
+// lists it — never thrown.
+Future<void> commitWithUnloadingFeed(WriteBatch batch, {FirebaseFirestore? db}) async {
+  final pending = _pendingUnloadingFeedOps[batch];
+  _pendingUnloadingFeedOps[batch] = null;
+  await batch.commit();
+  if (pending == null || pending.isEmpty) return;
+  final firestore = db ?? FirebaseFirestore.instance;
+  try {
+    final feedBatch = firestore.batch();
+    for (final p in pending) {
+      final data = p.op.data;
+      if (data == null) {
+        feedBatch.delete(p.op.ref(firestore));
+      } else {
+        feedBatch.set(p.op.ref(firestore), data, SetOptions(merge: true));
+      }
+    }
+    await feedBatch.commit();
+  } catch (e) {
+    final code = e is FirebaseException ? e.code : e.toString();
+    final ids = pending.map((p) => 'unloading_feed/${p.op.siteId}/loads/${p.op.recordId}').toSet();
+    final msg = '[unloading_feed] mirror write FAILED ($code): ${ids.join(', ')}';
+    debugPrint(msg);
+    unloadingFeedSyncFailures.value = [msg, ...unloadingFeedSyncFailures.value.take(19)];
+    for (final source in pending.map((p) => p.source).whereType<DocumentReference>().toSet()) {
+      try {
+        await source.update({
+          'unloadingFeedSyncError': code,
+          'unloadingFeedSyncErrorAt': FieldValue.serverTimestamp(),
+        });
+      } catch (flagError) {
+        debugPrint('[unloading_feed] could not flag ${source.path}: $flagError');
+      }
+    }
   }
-  if (oldSiteId != null && oldSiteId != newSiteId) {
-    _stageUnloadingFeedDelete(
-      batch: batch,
-      siteId: oldSiteId,
-      recordId: recordId,
-    );
-  }
-  if (name.isEmpty) return null;
-  if (newSiteId == null) {
-    debugPrint(
-      '[unloading_feed] Could not resolve unloadingSiteId for site name '
-      '"$name" (record $recordId, source $sourceType) — feed mirror not '
-      'written for this save. Use the admin "Rebuild Unloading Feed" tool '
-      'once the site is registered to backfill it.',
-    );
-    return null;
-  }
-  final ref = FirebaseFirestore.instance
-      .collection('unloading_feed')
-      .doc(newSiteId)
-      .collection('loads')
-      .doc(recordId);
-  batch.set(ref, {
-    'billNumber': billNumber ?? '',
-    'lorryNumber': lorryNumber ?? '',
-    'date': date ?? '',
-    'time': time,
-    'unloadingSiteId': newSiteId,
-    'unloadingSiteName': name,
-    'sourceType': sourceType,
-    'updatedAt': FieldValue.serverTimestamp(),
-  }, SetOptions(merge: true));
-  return newSiteId;
 }
 
 // ---------------- REBUILD UNLOADING FEED (Admin tool) ----------------
@@ -77909,7 +78725,7 @@ Future<String?> _reconcileUnloadingFeedEntry({
 // manual_site_reports data for a date range — for records saved before
 // this feature existed (no dual-write yet), or anything the dual-write
 // paths above couldn't resolve a site for at save time (see
-// _reconcileUnloadingFeedEntry's debugPrint). Also optionally removes
+// reconcileUnloadingFeedEntry's debugPrint). Also optionally removes
 // orphan feed docs (source record since deleted) in the same range.
 // Read-only on the real collections — never creates/edits/deletes a real
 // work_record or manual_site_report, only ever writes unloading_feed and
@@ -77929,10 +78745,6 @@ class _RebuildUnloadingFeedScreenState
   bool _removeOrphans = false;
   bool _running = false;
   String _status = '';
-  int _processed = 0;
-  int _written = 0;
-  int _skipped = 0;
-  int _deleted = 0;
 
   String _ymd(DateTime d) =>
       '${d.year.toString().padLeft(4, '0')}-'
@@ -77984,133 +78796,32 @@ class _RebuildUnloadingFeedScreenState
       final confirmed = await _confirmOrphanRemoval();
       if (!confirmed) return;
     }
-
     final range =
         _dateRange ??
         DateTimeRange(
           start: DateTime.now().subtract(const Duration(days: 30)),
           end: DateTime.now(),
         );
-    final start = _ymd(range.start);
-    final end = _ymd(range.end);
-
     setState(() {
       _running = true;
       _status = 'Loading records...';
-      _processed = 0;
-      _written = 0;
-      _skipped = 0;
-      _deleted = 0;
     });
-
     try {
-      final workSnap = await FirebaseFirestore.instance
-          .collectionGroup('work_records')
-          .where('isLoadingCategory', isEqualTo: true)
-          .where('date', isGreaterThanOrEqualTo: start)
-          .where('date', isLessThanOrEqualTo: end)
-          .get();
-      final manualSnap = await FirebaseFirestore.instance
-          .collection('manual_site_reports')
-          .where('date', isGreaterThanOrEqualTo: start)
-          .where('date', isLessThanOrEqualTo: end)
-          .get();
-
-      final validRecordIds = <String>{};
-      var batch = FirebaseFirestore.instance.batch();
-      var opsInBatch = 0;
-
-      Future<void> flushIfNeeded() async {
-        if (opsInBatch >= 400) {
-          await batch.commit();
-          batch = FirebaseFirestore.instance.batch();
-          opsInBatch = 0;
-        }
-      }
-
-      final allDocs = [...workSnap.docs, ...manualSnap.docs];
-      for (final doc in allDocs) {
-        final data = doc.data();
-        validRecordIds.add(doc.id);
-        _processed++;
-        final name = (data['unloadingSiteName'] ?? '').toString().trim();
-        if (name.isEmpty) {
-          _skipped++;
-        } else {
-          final isManual = data['isManualEntry'] == true;
-          final time =
-              data['loadCompletedAt'] ??
-              data['loadStartedAt'] ??
-              data['createdAt'];
-          final existingId = data['unloadingSiteId'] as String?;
-          final resolvedId = await _reconcileUnloadingFeedEntry(
-            batch: batch,
-            recordId: doc.id,
-            oldSiteId: existingId,
-            unloadingSiteName: name,
-            billNumber: (data['billNumber'] ?? '').toString(),
-            lorryNumber: (data['truckNumber'] ?? '').toString(),
-            date: (data['date'] ?? '').toString(),
-            time: time,
-            sourceType: isManual ? 'manual_report' : 'work_record',
-          );
-          if (resolvedId == null) {
-            _skipped++;
-          } else {
-            _written++;
-            opsInBatch++;
-            if (existingId != resolvedId) {
-              batch.update(doc.reference, {'unloadingSiteId': resolvedId});
-              opsInBatch++;
-            }
+      // Same planner / site resolution as every save path (see
+      // rebuildUnloadingFeed): company + private work_records (GPS and
+      // non-GPS trucks) and manual_site_reports.
+      final result = await rebuildUnloadingFeed(
+        db: FirebaseFirestore.instance,
+        start: range.start,
+        end: range.end,
+        removeOrphans: _removeOrphans,
+        onProgress: (done, total) {
+          if (done % 25 == 0 && mounted) {
+            setState(() => _status = 'Processed $done of $total...');
           }
-        }
-        await flushIfNeeded();
-        if (_processed % 25 == 0 && mounted) {
-          setState(() => _status = 'Processed $_processed of ${allDocs.length}...');
-        }
-      }
-      if (opsInBatch > 0) {
-        await batch.commit();
-        batch = FirebaseFirestore.instance.batch();
-        opsInBatch = 0;
-      }
-
-      if (_removeOrphans) {
-        if (mounted) {
-          setState(() => _status = 'Checking for orphan feed entries...');
-        }
-        final sitesSnap = await FirebaseFirestore.instance
-            .collection('sites')
-            .get();
-        for (final siteDoc in sitesSnap.docs) {
-          final feedSnap = await FirebaseFirestore.instance
-              .collection('unloading_feed')
-              .doc(siteDoc.id)
-              .collection('loads')
-              .where('date', isGreaterThanOrEqualTo: start)
-              .where('date', isLessThanOrEqualTo: end)
-              .get();
-          for (final feedDoc in feedSnap.docs) {
-            if (!validRecordIds.contains(feedDoc.id)) {
-              batch.delete(feedDoc.reference);
-              opsInBatch++;
-              _deleted++;
-              await flushIfNeeded();
-            }
-          }
-        }
-        if (opsInBatch > 0) await batch.commit();
-      }
-
-      if (mounted) {
-        setState(() {
-          _status =
-              'Done. Processed $_processed, written $_written, '
-              'skipped $_skipped'
-              '${_removeOrphans ? ', removed $_deleted orphan(s)' : ''}.';
-        });
-      }
+        },
+      );
+      if (mounted) setState(() => _status = 'Done. ${result.summary()}');
     } catch (e) {
       if (mounted) setState(() => _status = 'Failed: $e');
     } finally {
@@ -78125,6 +78836,14 @@ class _RebuildUnloadingFeedScreenState
         title: const Text('Rebuild Unloading Feed'),
         backgroundColor: Colors.blue[800],
         foregroundColor: Colors.white,
+        actions: [
+          TextButton.icon(
+            key: const ValueKey('open-unloading-feed-check'),
+            onPressed: () => pushWebAware(context, const UnloadingFeedCheckScreen()),
+            icon: const Icon(Icons.fact_check_outlined, color: Colors.white),
+            label: const Text('Feed Check', style: TextStyle(color: Colors.white)),
+          ),
+        ],
       ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
@@ -78197,6 +78916,637 @@ class _RebuildUnloadingFeedScreenState
           ),
         ),
       ),
+    );
+  }
+}
+
+// ---------------- UNLOADING FEED ENGINE (Rebuild tool + Feed Check) ----------------
+// Load records = work_records (collectionGroup; supervisor company AND
+// private loads, QR + manual New Work, GPS and non-GPS trucks alike) +
+// manual_site_reports. 'date' is normally a 'yyyy-MM-dd' string; a second,
+// best-effort query also picks up any record whose date is a Timestamp.
+Future<List<QueryDocumentSnapshot<Map<String, dynamic>>>> fetchUnloadingLoadRecords({
+  required FirebaseFirestore db,
+  required DateTime start,
+  required DateTime end,
+}) async {
+  final s = unloadingFeedDateKey(start);
+  final e = unloadingFeedDateKey(end);
+  final byPath = <String, QueryDocumentSnapshot<Map<String, dynamic>>>{};
+  void addAll(QuerySnapshot<Map<String, dynamic>> snap) {
+    for (final d in snap.docs) {
+      byPath[d.reference.path] = d;
+    }
+  }
+
+  addAll(await db
+      .collectionGroup('work_records')
+      .where('isLoadingCategory', isEqualTo: true)
+      .where('date', isGreaterThanOrEqualTo: s)
+      .where('date', isLessThanOrEqualTo: e)
+      .get());
+  addAll(await db
+      .collection('manual_site_reports')
+      .where('date', isGreaterThanOrEqualTo: s)
+      .where('date', isLessThanOrEqualTo: e)
+      .get());
+  final ts0 = Timestamp.fromDate(DateTime(start.year, start.month, start.day));
+  final ts1 = Timestamp.fromDate(DateTime(end.year, end.month, end.day, 23, 59, 59));
+  try {
+    addAll(await db
+        .collectionGroup('work_records')
+        .where('isLoadingCategory', isEqualTo: true)
+        .where('date', isGreaterThanOrEqualTo: ts0)
+        .where('date', isLessThanOrEqualTo: ts1)
+        .get());
+    addAll(await db
+        .collection('manual_site_reports')
+        .where('date', isGreaterThanOrEqualTo: ts0)
+        .where('date', isLessThanOrEqualTo: ts1)
+        .get());
+  } catch (err) {
+    debugPrint('[unloading_feed] Timestamp-date query skipped: $err');
+  }
+  return byPath.values.toList();
+}
+
+// The feed key of a load is ONLY its Unloading Location: the stored
+// unloadingSiteId when that sites doc still exists (survives a site rename),
+// else unloadingSiteName matched by name. The loading site (siteName /
+// siteId), GPS location and the truck's GPS device are never used.
+UnloadingSiteResolution resolveLoadUnloadingSite(
+  Map<String, dynamic> load,
+  List<({String id, Map<String, dynamic> data})> sites,
+) {
+  final stored = (load['unloadingSiteId'] ?? '').toString();
+  if (stored.isNotEmpty && sites.any((s) => s.id == stored)) {
+    return UnloadingSiteResolution('picked_id', stored, [stored]);
+  }
+  return resolveUnloadingSiteByName(load['unloadingSiteName'] as String?, sites);
+}
+
+String? _validStoredUnloadingSiteId(
+  Map<String, dynamic> load,
+  List<({String id, Map<String, dynamic> data})> sites,
+) {
+  final r = resolveLoadUnloadingSite(load, sites);
+  return r.reason == 'picked_id' ? r.siteId : null;
+}
+
+Object? _loadRecordTime(Map<String, dynamic> data) =>
+    data['loadCompletedAt'] ?? data['loadStartedAt'] ?? data['createdAt'];
+
+String _loadRecordSource(Map<String, dynamic> data) =>
+    data['isManualEntry'] == true ? 'manual_report' : 'work_record';
+
+class RebuildUnloadingFeedResult {
+  int scanned = 0;
+  int written = 0;
+  int duplicateWarned = 0;
+  int removedOrphans = 0;
+  final Map<String, int> skipped = {}; // reason -> count
+  int get skippedTotal => skipped.values.fold(0, (a, b) => a + b);
+
+  String summary() {
+    final reasons = skipped.entries.map((e) => '${unloadingFeedReasonLabel(e.key)}: ${e.value}').join(', ');
+    return 'Scanned $scanned, written $written, skipped $skippedTotal'
+        '${reasons.isEmpty ? '' : ' ($reasons)'}'
+        '${duplicateWarned > 0 ? ', duplicate site name warnings: $duplicateWarned' : ''}'
+        '${removedOrphans > 0 ? ', removed $removedOrphans orphan(s)' : ''}.';
+  }
+}
+
+String unloadingFeedReasonLabel(String reason) => switch (reason) {
+      'no_site_name' => 'no unloading location',
+      'site_not_found' => 'location not found',
+      'duplicate_name' => 'duplicate site name',
+      _ => reason,
+    };
+
+// Idempotent backfill / repair for a date range (merge-set, same planner the
+// save paths use). Also forward-fixes unloadingSiteId and clears a stale
+// unloadingFeedSyncError on the source record.
+Future<RebuildUnloadingFeedResult> rebuildUnloadingFeed({
+  required FirebaseFirestore db,
+  required DateTime start,
+  required DateTime end,
+  bool removeOrphans = false,
+  void Function(int done, int total)? onProgress,
+}) async {
+  final result = RebuildUnloadingFeedResult();
+  final records = await fetchUnloadingLoadRecords(db: db, start: start, end: end);
+  var batch = db.batch();
+  var ops = 0;
+  Future<void> flush([bool force = false]) async {
+    if (ops >= 400 || (force && ops > 0)) {
+      await batch.commit();
+      batch = db.batch();
+      ops = 0;
+    }
+  }
+
+  final validIds = <String>{};
+  final allSites = await unloadingSitesSnapshot(db: db, forceRefresh: true);
+  for (final doc in records) {
+    final data = doc.data();
+    validIds.add(doc.id);
+    result.scanned++;
+    final existingId = data['unloadingSiteId'] as String?;
+    final plan = await planUnloadingFeedEntry(
+      recordId: doc.id,
+      oldSiteId: existingId,
+      pickedSiteId: _validStoredUnloadingSiteId(data, allSites),
+      unloadingSiteName: data['unloadingSiteName'] as String?,
+      billNumber: (data['billNumber'] ?? '').toString(),
+      lorryNumber: (data['truckNumber'] ?? '').toString(),
+      date: data['date'],
+      time: _loadRecordTime(data),
+      sourceType: _loadRecordSource(data),
+      db: db,
+    );
+    if (plan.siteId == null) {
+      result.skipped.update(plan.resolution.reason, (v) => v + 1, ifAbsent: () => 1);
+    } else {
+      if (plan.resolution.isDuplicate) result.duplicateWarned++;
+      result.written++;
+      for (final op in plan.ops) {
+        if (op.data == null) {
+          batch.delete(op.ref(db));
+        } else {
+          batch.set(op.ref(db), op.data!, SetOptions(merge: true));
+        }
+        ops++;
+      }
+      if (existingId != plan.siteId || data.containsKey('unloadingFeedSyncError')) {
+        batch.update(doc.reference, {
+          'unloadingSiteId': plan.siteId,
+          if (data.containsKey('unloadingFeedSyncError')) 'unloadingFeedSyncError': FieldValue.delete(),
+        });
+        ops++;
+      }
+    }
+    await flush();
+    onProgress?.call(result.scanned, records.length);
+  }
+  await flush(true);
+
+  if (removeOrphans) {
+    final s = unloadingFeedDateKey(start);
+    final e = unloadingFeedDateKey(end);
+    for (final site in await unloadingSitesSnapshot(db: db, forceRefresh: true)) {
+      final feed = await db
+          .collection('unloading_feed')
+          .doc(site.id)
+          .collection('loads')
+          .where('date', isGreaterThanOrEqualTo: s)
+          .where('date', isLessThanOrEqualTo: e)
+          .get();
+      for (final f in feed.docs) {
+        if (!validIds.contains(f.id)) {
+          batch.delete(f.reference);
+          ops++;
+          result.removedOrphans++;
+          await flush();
+        }
+      }
+    }
+    await flush(true);
+  }
+  return result;
+}
+
+// ---- Unloading Feed Check (diagnostics) ----
+class UnloadingFeedCheckRow {
+  final DocumentReference<Map<String, dynamic>> ref;
+  final Map<String, dynamic> data;
+  final String billNumber;
+  final String date;
+  final String truckNumber;
+  final bool gpsTruck;
+  final String reason;
+  final bool fixable;
+  const UnloadingFeedCheckRow({
+    required this.ref,
+    required this.data,
+    required this.billNumber,
+    required this.date,
+    required this.truckNumber,
+    required this.gpsTruck,
+    required this.reason,
+    required this.fixable,
+  });
+}
+
+class UnloadingFeedCheckResult {
+  final String siteId;
+  final int records;
+  final int gpsRecords;
+  final int nonGpsRecords;
+  final int feedDocs;
+  final int inFeed;
+  final int extraFeedDocs;
+  final List<UnloadingFeedCheckRow> missing;
+  final List<String> duplicateSiteIds;
+  // Loads in the range whose Unloading Location links to NO site (empty, or
+  // a typed name with no matching sites doc) — never mirrored anywhere.
+  final List<UnloadingFeedCheckRow> unlinked;
+  // Feed docs in range the unloading site has ticked as received.
+  final int receivedCount;
+  const UnloadingFeedCheckResult({
+    this.unlinked = const [],
+    this.receivedCount = 0,
+    required this.siteId,
+    required this.records,
+    required this.gpsRecords,
+    required this.nonGpsRecords,
+    required this.feedDocs,
+    required this.inFeed,
+    required this.extraFeedDocs,
+    required this.missing,
+    required this.duplicateSiteIds,
+  });
+}
+
+// Read-only. A record belongs to the site when its stored unloadingSiteId is
+// the site, or its unloadingSiteName matches the site's name (trim / case /
+// spaces). GPS truck = trucks doc with a gpsDeviceId (vehicleMatchKey match).
+Future<UnloadingFeedCheckResult> runUnloadingFeedCheck({
+  required FirebaseFirestore db,
+  required String siteId,
+  required DateTime start,
+  required DateTime end,
+}) async {
+  final sites = await unloadingSitesSnapshot(db: db, forceRefresh: true);
+  final site = sites.where((s) => s.id == siteId).firstOrNull;
+  final siteKey = normalizeSiteName((site?.data['name'] ?? '').toString());
+  final dupIds = [
+    for (final s in sites)
+      if (siteKey.isNotEmpty && s.id != siteId && normalizeSiteName((s.data['name'] ?? '').toString()) == siteKey)
+        s.id,
+  ];
+
+  final trucks = await db.collection('trucks').get();
+  final gpsKeys = {
+    for (final t in trucks.docs)
+      if ((t.data()['gpsDeviceId'] ?? '').toString().trim().isNotEmpty)
+        vehicleMatchKey((t.data()['truckNumber'] ?? '').toString()),
+  };
+
+  final all = await fetchUnloadingLoadRecords(db: db, start: start, end: end);
+  final unlinked = <UnloadingFeedCheckRow>[];
+  final records = <QueryDocumentSnapshot<Map<String, dynamic>>>[];
+  for (final d in all) {
+    final data = d.data();
+    final res = resolveLoadUnloadingSite(data, sites);
+    if (res.siteId == null) {
+      final loc = (data['unloadingSiteName'] ?? '').toString().trim();
+      final truck = (data['truckNumber'] ?? '').toString();
+      unlinked.add(UnloadingFeedCheckRow(
+        ref: d.reference,
+        data: data,
+        billNumber: (data['billNumber'] ?? '').toString(),
+        date: unloadingFeedDateKey(data['date']),
+        truckNumber: truck,
+        gpsTruck: truck.isNotEmpty && gpsKeys.contains(vehicleMatchKey(truck)),
+        reason: res.reason == 'no_site_name'
+            ? 'No unloading location'
+            : "Unloading location not found: '$loc'",
+        fixable: false,
+      ));
+      continue;
+    }
+    // Belongs to this site by its Unloading Location: resolved id, or the
+    // same name (so a duplicate-name site still shows where its loads went).
+    if (res.siteId == siteId ||
+        (siteKey.isNotEmpty && normalizeSiteName(data['unloadingSiteName'] as String?) == siteKey)) {
+      records.add(d);
+    }
+  }
+
+  final feed = await db
+      .collection('unloading_feed')
+      .doc(siteId)
+      .collection('loads')
+      .where('date', isGreaterThanOrEqualTo: unloadingFeedDateKey(start))
+      .where('date', isLessThanOrEqualTo: unloadingFeedDateKey(end))
+      .get();
+  final feedIds = feed.docs.map((d) => d.id).toSet();
+
+  var gps = 0;
+  final missing = <UnloadingFeedCheckRow>[];
+  for (final r in records) {
+    final data = r.data();
+    final truck = (data['truckNumber'] ?? '').toString();
+    final isGps = truck.isNotEmpty && gpsKeys.contains(vehicleMatchKey(truck));
+    if (isGps) gps++;
+    if (feedIds.contains(r.id)) continue;
+    final target = resolveLoadUnloadingSite(data, sites).siteId;
+    String reason;
+    var fixable = true;
+    if (target != null && target != siteId) {
+      reason = 'Duplicate site name — mirrored to site $target';
+      fixable = false;
+    } else if (data['unloadingFeedSyncError'] != null) {
+      reason = 'Feed write failed: ${data['unloadingFeedSyncError']}';
+    } else {
+      reason = 'Not in feed (saved before the feed existed, or the mirror was skipped)';
+    }
+    missing.add(UnloadingFeedCheckRow(
+      ref: r.reference,
+      data: data,
+      billNumber: (data['billNumber'] ?? '').toString(),
+      date: unloadingFeedDateKey(data['date']),
+      truckNumber: truck,
+      gpsTruck: isGps,
+      reason: reason,
+      fixable: fixable,
+    ));
+  }
+  final recordIds = records.map((r) => r.id).toSet();
+  return UnloadingFeedCheckResult(
+    siteId: siteId,
+    records: records.length,
+    gpsRecords: gps,
+    nonGpsRecords: records.length - gps,
+    feedDocs: feed.docs.length,
+    inFeed: records.length - missing.length,
+    extraFeedDocs: feedIds.where((id) => !recordIds.contains(id)).length,
+    missing: missing,
+    duplicateSiteIds: dupIds,
+    unlinked: unlinked,
+    receivedCount: feed.docs.where((d) => d.data()['received'] == true).length,
+  );
+}
+
+// Copies fixable missing rows into unloading_feed/{siteId}/loads. Idempotent:
+// an existing feed doc is never overwritten (skipped).
+Future<({int written, int skipped})> fixMissingUnloadingFeed({
+  required FirebaseFirestore db,
+  required UnloadingFeedCheckResult check,
+}) async {
+  var written = 0;
+  var skipped = 0;
+  for (final row in check.missing) {
+    if (!row.fixable) {
+      skipped++;
+      continue;
+    }
+    final plan = await planUnloadingFeedEntry(
+      recordId: row.ref.id,
+      oldSiteId: null,
+      pickedSiteId: check.siteId,
+      unloadingSiteName: (row.data['unloadingSiteName'] ?? '').toString().trim().isEmpty
+          ? 'site'
+          : row.data['unloadingSiteName'] as String,
+      billNumber: row.billNumber,
+      lorryNumber: row.truckNumber,
+      date: row.data['date'],
+      time: _loadRecordTime(row.data),
+      sourceType: _loadRecordSource(row.data),
+      db: db,
+    );
+    final op = plan.ops.single;
+    final ref = op.ref(db);
+    if ((await ref.get()).exists) {
+      skipped++;
+      continue;
+    }
+    final batch = db.batch();
+    batch.set(ref, op.data!, SetOptions(merge: true));
+    batch.update(row.ref, {
+      if ((row.data['unloadingSiteId'] ?? '').toString().isEmpty) 'unloadingSiteId': check.siteId,
+      if (row.data.containsKey('unloadingFeedSyncError')) 'unloadingFeedSyncError': FieldValue.delete(),
+      if (row.data.containsKey('unloadingFeedSyncError')) 'unloadingFeedSyncErrorAt': FieldValue.delete(),
+    });
+    await batch.commit();
+    written++;
+  }
+  return (written: written, skipped: skipped);
+}
+
+class UnloadingFeedCheckScreen extends StatefulWidget {
+  final FirebaseFirestore? firestoreOverride;
+  final String? currentUidOverride;
+  const UnloadingFeedCheckScreen({super.key, this.firestoreOverride, this.currentUidOverride});
+
+  @override
+  State<UnloadingFeedCheckScreen> createState() => _UnloadingFeedCheckScreenState();
+}
+
+class _UnloadingFeedCheckScreenState extends State<UnloadingFeedCheckScreen> {
+  FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
+  bool? _allowed;
+  String? _siteId;
+  DateTimeRange _range = DateTimeRange(
+    start: DateTime.now().subtract(const Duration(days: 30)),
+    end: DateTime.now(),
+  );
+  bool _busy = false;
+  String _status = '';
+  UnloadingFeedCheckResult? _result;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkRole();
+  }
+
+  Future<void> _checkRole() async {
+    final uid = widget.currentUidOverride ?? FirebaseAuth.instance.currentUser?.uid;
+    var ok = false;
+    if (uid != null) {
+      try {
+        final role = (await _db.collection('users').doc(uid).get()).data()?['role'];
+        ok = role == 'admin' || role == 'owner';
+      } catch (_) {}
+    }
+    if (mounted) setState(() => _allowed = ok);
+  }
+
+  Future<void> _run() async {
+    final siteId = _siteId;
+    if (siteId == null) return;
+    setState(() {
+      _busy = true;
+      _status = 'Checking...';
+    });
+    try {
+      final r = await runUnloadingFeedCheck(db: _db, siteId: siteId, start: _range.start, end: _range.end);
+      setState(() {
+        _result = r;
+        _status = '';
+      });
+    } catch (e) {
+      setState(() => _status = 'Check failed: ${e is FirebaseException ? e.code : e}');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _fix() async {
+    final r = _result;
+    if (r == null) return;
+    setState(() => _busy = true);
+    try {
+      final out = await fixMissingUnloadingFeed(db: _db, check: r);
+      await _run();
+      if (mounted) {
+        setState(() => _status = 'Fix missing: copied ${out.written}, skipped ${out.skipped}.');
+      }
+    } catch (e) {
+      if (mounted) setState(() => _status = 'Fix failed: ${e is FirebaseException ? e.code : e}');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  String _ymd(DateTime d) => unloadingFeedDateKey(d);
+
+  @override
+  Widget build(BuildContext context) {
+    final r = _result;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Unloading Feed Check'),
+        backgroundColor: Colors.blue[800],
+        foregroundColor: Colors.white,
+      ),
+      body: _allowed == null
+          ? const Center(child: CircularProgressIndicator())
+          : _allowed == false
+              ? const Center(
+                  child: Text('Admin / owner only.', key: ValueKey('feed-check-no-access')),
+                )
+              : ListView(
+                  padding: const EdgeInsets.all(12),
+                  children: [
+                    StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+                      stream: ReferenceCollectionCache.stream('sites', db: widget.firestoreOverride),
+                      builder: (context, snap) {
+                        final sites = (snap.data?.docs ?? const [])
+                            .where((d) => d.data()['canBeUnloadingSite'] != false)
+                            .toList()
+                          ..sort((a, b) => (a.data()['name'] ?? '')
+                              .toString()
+                              .toLowerCase()
+                              .compareTo((b.data()['name'] ?? '').toString().toLowerCase()));
+                        return DropdownButtonFormField<String>(
+                          key: const ValueKey('feed-check-site'),
+                          initialValue: _siteId,
+                          isExpanded: true,
+                          decoration: const InputDecoration(labelText: 'Unloading site', isDense: true),
+                          items: [
+                            for (final d in sites)
+                              DropdownMenuItem(
+                                value: d.id,
+                                child: Text(
+                                  siteDisplayName(siteId: d.id, loaded: true, siteData: d.data()),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          onChanged: (v) => setState(() {
+                            _siteId = v;
+                            _result = null;
+                          }),
+                        );
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: _busy
+                              ? null
+                              : () async {
+                                  final picked = await showDateRangePicker(
+                                    context: context,
+                                    firstDate: DateTime(2020),
+                                    lastDate: DateTime.now().add(const Duration(days: 1)),
+                                    initialDateRange: _range,
+                                  );
+                                  if (picked != null) setState(() => _range = picked);
+                                },
+                          icon: const Icon(Icons.date_range, size: 18),
+                          label: Text('${_ymd(_range.start)} - ${_ymd(_range.end)}'),
+                        ),
+                        ElevatedButton(
+                          key: const ValueKey('feed-check-run'),
+                          onPressed: _busy || _siteId == null ? null : _run,
+                          child: const Text('CHECK'),
+                        ),
+                        if (r != null && r.missing.any((m) => m.fixable))
+                          ElevatedButton(
+                            key: const ValueKey('feed-check-fix'),
+                            onPressed: _busy ? null : _fix,
+                            style: ElevatedButton.styleFrom(backgroundColor: Colors.green[700]),
+                            child: const Text('FIX MISSING'),
+                          ),
+                      ],
+                    ),
+                    if (_status.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(_status, key: const ValueKey('feed-check-status')),
+                      ),
+                    if (r != null) ...[
+                      const SizedBox(height: 12),
+                      Text(
+                        'Loads in records: ${r.records} (GPS trucks ${r.gpsRecords}, '
+                        'non-GPS trucks ${r.nonGpsRecords})\n'
+                        'Feed docs: ${r.feedDocs} · In feed: ${r.inFeed} · '
+                        'Missing: ${r.missing.length} · Feed docs with no record: ${r.extraFeedDocs}\n'
+                        'Received at the site: ${r.receivedCount} / ${r.feedDocs}',
+                        key: const ValueKey('feed-check-counts'),
+                      ),
+                      if (r.duplicateSiteIds.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            'Warning: other site(s) have the same name: '
+                            '${r.duplicateSiteIds.join(', ')}. Rename or remove duplicates.',
+                            key: const ValueKey('feed-check-duplicate-warning'),
+                            style: TextStyle(color: Colors.orange[900]),
+                          ),
+                        ),
+                      const SizedBox(height: 8),
+                      if (r.unlinked.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Text(
+                            'Loads with no matching unloading location (any site): ${r.unlinked.length}',
+                            key: const ValueKey('feed-check-unlinked-count'),
+                            style: TextStyle(color: Colors.orange[900], fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      for (final m in r.unlinked)
+                        ListTile(
+                          key: ValueKey('feed-check-unlinked-${m.ref.id}'),
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            'Bill ${m.billNumber.isEmpty ? '-' : m.billNumber} · ${m.date} · '
+                            '${m.truckNumber.isEmpty ? '-' : m.truckNumber}',
+                          ),
+                          subtitle: Text(m.reason),
+                        ),
+                      for (final m in r.missing)
+                        ListTile(
+                          key: ValueKey('feed-check-missing-${m.ref.id}'),
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            'Bill ${m.billNumber.isEmpty ? '-' : m.billNumber} · ${m.date} · '
+                            '${m.truckNumber.isEmpty ? '-' : m.truckNumber} '
+                            '(${m.gpsTruck ? 'GPS' : 'no GPS'})',
+                          ),
+                          subtitle: Text(m.reason),
+                        ),
+                    ],
+                  ],
+                ),
     );
   }
 }
