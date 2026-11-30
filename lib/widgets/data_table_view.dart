@@ -446,9 +446,13 @@ class DataTableToolbar extends StatelessWidget {
   // Shows an EXPORT menu (PDF / Image (PNG)); called with
   // DataTableToolbar.exportPdf or DataTableToolbar.exportPng.
   final ValueChanged<String>? onExport;
+  // Adds a third menu entry, "Detailed PDF" (exportPdfDetailed) — one
+  // section per record with item-level details after the summary table.
+  final bool showDetailedExport;
 
   static const String exportPdf = 'pdf';
   static const String exportPng = 'png';
+  static const String exportPdfDetailed = 'pdf_detailed';
 
   const DataTableToolbar({
     super.key,
@@ -460,6 +464,7 @@ class DataTableToolbar extends StatelessWidget {
     this.onFilterChanged,
     this.upperCaseSearch = false,
     this.onExport,
+    this.showDetailedExport = false,
   });
 
   Widget _exportMenu() {
@@ -467,8 +472,8 @@ class DataTableToolbar extends StatelessWidget {
       key: const ValueKey('dtv-export'),
       tooltip: 'Export',
       onSelected: (v) => onExport?.call(v),
-      itemBuilder: (_) => const [
-        PopupMenuItem(
+      itemBuilder: (_) => [
+        const PopupMenuItem(
           key: ValueKey('dtv-export-pdf'),
           value: exportPdf,
           child: ListTile(
@@ -477,7 +482,7 @@ class DataTableToolbar extends StatelessWidget {
             title: Text('PDF'),
           ),
         ),
-        PopupMenuItem(
+        const PopupMenuItem(
           key: ValueKey('dtv-export-png'),
           value: exportPng,
           child: ListTile(
@@ -486,6 +491,16 @@ class DataTableToolbar extends StatelessWidget {
             title: Text('Image (PNG)'),
           ),
         ),
+        if (showDetailedExport)
+          const PopupMenuItem(
+            key: ValueKey('dtv-export-pdf-detailed'),
+            value: exportPdfDetailed,
+            child: ListTile(
+              dense: true,
+              leading: Icon(Icons.article_outlined),
+              title: Text('Detailed PDF'),
+            ),
+          ),
       ],
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),

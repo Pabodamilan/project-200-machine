@@ -59171,7 +59171,108 @@ class _RepairHistoryScreenState extends State<RepairHistoryScreen> {
     );
   }
 
-  void _search() => setState(() => _stream = _buildStream());
+  void _search() => setState(() {
+        _stream = _buildStream();
+        _serviceStream = _buildServiceStream();
+      });
+
+  // "REPAIRS + SERVICES" view: this vehicle's service_records next to its
+  // repairs in one table (Type column, newest first). Single-field
+  // equality, no orderBy — no composite index.
+  bool _withServices = false;
+  late Stream<QuerySnapshot>? _serviceStream = _buildServiceStream();
+  final _mixedTable = DataTableController<MaintenanceRow>();
+  String _mixedType = kMaintenanceFilterAll;
+  final _mixedSearchController = TextEditingController();
+  String _mixedSearch = '';
+
+  Stream<QuerySnapshot>? _buildServiceStream() {
+    final vehicleNumber = normalizeVehicleNumber(_searchController.text);
+    if (vehicleNumber.isEmpty) return null;
+    return timeoutFirstEventOnly(
+      _db.collection('service_records').where('vehicleNumber', isEqualTo: vehicleNumber).snapshots(),
+      const Duration(seconds: 15),
+      onTimeout: () => TimeoutException('Taking too long to load service history.'),
+    );
+  }
+
+  Widget _mixedHistory(List<RepairRow> repairs) {
+    return StreamBuilder<QuerySnapshot>(
+      stream: _serviceStream,
+      builder: (context, snap) {
+        if (snap.hasError) {
+          return ErrorState(
+            message: snap.error is TimeoutException
+                ? 'Taking too long — RETRY'
+                : 'Failed to load service history: ${snap.error}',
+            onRetry: _search,
+          );
+        }
+        if (!snap.hasData) return const LoadingState();
+        final all = [
+          for (final r in repairs) MaintenanceRow.repair(r.id, r.data),
+          for (final d in snap.data!.docs) MaintenanceRow.service(d.id, d.data() as Map<String, dynamic>),
+        ]..sort(compareMaintenanceNewestFirst);
+        final rows = filterMaintenanceRows(all, type: _mixedType, search: _mixedSearch);
+        final vehicle = normalizeVehicleNumber(_searchController.text);
+        return Padding(
+          padding: const EdgeInsets.all(AppSpacing.md),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              DataTableToolbar(
+                searchController: _mixedSearchController,
+                searchHint: 'Search code, description or schedule',
+                onSearchChanged: (v) => setState(() => _mixedSearch = v),
+                showDetailedExport: true,
+                onExport: (f) => exportDataTable<MaintenanceRow>(
+                  context,
+                  format: f,
+                  controller: _mixedTable,
+                  title: 'Truck Repair & Service History',
+                  extraHeaderLines: ['Truck: $vehicle'],
+                  filters: describeTableFilters(
+                    search: _mixedSearch,
+                    extra: {
+                      if (_mixedType != kMaintenanceFilterAll) 'Type': _mixedType,
+                      if (_categoryFilter != 'ALL') 'Repair category': _categoryFilter,
+                    },
+                  ),
+                  db: widget.firestoreOverride,
+                  uid: widget.currentUidOverride,
+                  detailSections: (rows) => buildMaintenanceDetailSections(rows, nameOf: _nameOf),
+                ),
+              ),
+              const SizedBox(height: AppSpacing.sm),
+              _MaintenanceTypeChips(
+                value: _mixedType,
+                onChanged: (v) => setState(() => _mixedType = v),
+                keyPrefix: 'history-type',
+              ),
+              const SizedBox(height: AppSpacing.sm),
+              Expanded(
+                child: DataTableView<MaintenanceRow>(
+                  rows: rows,
+                  columns: maintenanceTableColumns(kTruckHistoryTableColumns, nameOf: _nameOf),
+                  controller: _mixedTable,
+                  rowHeight: 56,
+                  resetPageKey: '$_mixedType|$_mixedSearch|$_categoryFilter',
+                  rowKey: (r) => '${r.type}/${r.id}',
+                  onRowTap: (r) => openMaintenanceRow(
+                    context,
+                    r,
+                    firestoreOverride: widget.firestoreOverride,
+                    currentUidOverride: widget.currentUidOverride,
+                  ),
+                  emptyState: const EmptyState(icon: Icons.history, title: 'NO REPAIR OR SERVICE HISTORY'),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
 
   final _table = DataTableController<RepairRow>();
   late final UserDirectory _users = UserDirectory.of(db: widget.firestoreOverride);
@@ -59204,6 +59305,7 @@ class _RepairHistoryScreenState extends State<RepairHistoryScreen> {
   void dispose() {
     _users.version.removeListener(_onUsersChanged);
     _searchController.dispose();
+    _mixedSearchController.dispose();
     super.dispose();
   }
 
@@ -59225,6 +59327,8 @@ class _RepairHistoryScreenState extends State<RepairHistoryScreen> {
           );
         }
         return TruckRepairScaffold(
+          firestoreOverride: widget.firestoreOverride,
+          currentUidOverride: widget.currentUidOverride,
           appBar: AppBar(
             title: const Text('Repair History'),
             backgroundColor: AppColors.navy,
@@ -59278,6 +59382,28 @@ class _RepairHistoryScreenState extends State<RepairHistoryScreen> {
                   },
                 ),
               ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(AppSpacing.md, AppSpacing.sm, AppSpacing.md, 0),
+                child: Wrap(
+                  spacing: 6,
+                  children: [
+                    ChoiceChip(
+                      key: const ValueKey('history-view-repairs'),
+                      label: const Text('REPAIRS'),
+                      selected: !_withServices,
+                      onSelected: (_) => setState(() => _withServices = false),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    ChoiceChip(
+                      key: const ValueKey('history-view-mixed'),
+                      label: const Text('REPAIRS + SERVICES'),
+                      selected: _withServices,
+                      onSelected: (_) => setState(() => _withServices = true),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ],
+                ),
+              ),
               Expanded(
                 child: _stream == null
                     ? const EmptyState(
@@ -59304,6 +59430,7 @@ class _RepairHistoryScreenState extends State<RepairHistoryScreen> {
                                       _categoryFilter)
                               .map(RepairRow.fromDoc)
                               .toList();
+                          if (_withServices) return _mixedHistory(byCategory);
                           if (byCategory.isEmpty) {
                             return const EmptyState(
                               icon: Icons.history,
@@ -59587,6 +59714,939 @@ class _RepairStatusCountBadge extends StatelessWidget {
 // tab bodies are RepairFinalApprovalScreen and ServiceApprovalListScreen
 // exactly as they already exist — no change to either screen's own
 // logic, each keeps its own AppBar/permission gate/query untouched.
+// ---------------- REPAIR + SERVICE COMBINED TABLES ----------------
+// Read-only view models over repairs/{id} and service_records/{id} docs
+// that are already streamed — building one never reads Firestore. Used by
+// Approval Center's ALL (TABLE) tab, Repair History's "Repairs + Services"
+// view, their summary/detailed exports, and the service approval detail.
+
+String _moneyCentsText(int? cents) => cents == null ? '-' : _formatMoney(_centsToMoney(cents));
+DateTime? _maintTs(Object? v) => v is Timestamp ? v.toDate() : (v is DateTime ? v : null);
+String _maintDateTime(DateTime? d) => d == null ? '-' : formatExportTimestamp(d);
+
+// Everything a service_records doc holds (ServiceRecordFormScreen's
+// payload), grouped the way an approver reads it. The form has no
+// tests/checks or part quantity fields — those are reported as absent,
+// never invented.
+class ServiceRecordDetails {
+  final String recordNo;
+  final String vehicleNumber;
+  final String status;
+  final String scheduleName;
+  final DateTime? serviceDate;
+  final double? km;
+  final double? milestoneKm;
+  final int? lateKm;
+  final String garageName;
+  final String garageContact;
+  final String doneByUid;
+  final String doneByName;
+  final DateTime? submittedAt;
+  final String decidedByUid;
+  final String decidedByName;
+  final DateTime? decidedAt;
+  final String returnReason;
+  final String note;
+  final List<({String name, String note})> itemsDone;
+  final List<({String name, String reason, String note})> itemsNotDone;
+  final List<({String name, int costCents})> optionalItems;
+  final int totalCents;
+  final List<Map<String, dynamic>> photos;
+  final List<Map<String, dynamic>> voices;
+
+  const ServiceRecordDetails({
+    required this.recordNo,
+    required this.vehicleNumber,
+    required this.status,
+    required this.scheduleName,
+    required this.serviceDate,
+    required this.km,
+    required this.milestoneKm,
+    required this.lateKm,
+    required this.garageName,
+    required this.garageContact,
+    required this.doneByUid,
+    required this.doneByName,
+    required this.submittedAt,
+    required this.decidedByUid,
+    required this.decidedByName,
+    required this.decidedAt,
+    required this.returnReason,
+    required this.note,
+    required this.itemsDone,
+    required this.itemsNotDone,
+    required this.optionalItems,
+    required this.totalCents,
+    required this.photos,
+    required this.voices,
+  });
+
+  factory ServiceRecordDetails.fromData(Map<String, dynamic> data) {
+    String str(String f) => (data[f] ?? '').toString().trim();
+    List<Map<String, dynamic>> maps(String f) => ((data[f] as List?) ?? const [])
+        .whereType<Map>()
+        .map((m) => Map<String, dynamic>.from(m))
+        .toList();
+    final lineResults = maps('lineResults');
+    final done = <({String name, String note})>[];
+    final notDone = <({String name, String reason, String note})>[];
+    for (final m in lineResults) {
+      final name = (m['name'] ?? '').toString();
+      final note = (m['note'] ?? '').toString().trim();
+      if (m['done'] != false) {
+        done.add((name: name, note: note));
+      } else {
+        notDone.add((name: name, reason: (m['notDoneReason'] ?? '').toString().trim(), note: note));
+      }
+    }
+    // Pre-checklist records: flat ticked list ({itemName}).
+    if (lineResults.isEmpty) {
+      for (final m in maps('items')) {
+        done.add((name: (m['itemName'] ?? m['name'] ?? '').toString(), note: ''));
+      }
+    }
+    return ServiceRecordDetails(
+      recordNo: str('recordNo'),
+      vehicleNumber: str('vehicleNumber'),
+      status: data['status'] == null ? ServiceRecordStatus.submitted : str('status'),
+      scheduleName: str('scheduleName'),
+      serviceDate: _maintTs(data['serviceDate']),
+      km: ((data['doneKm'] ?? data['currentKm']) as num?)?.toDouble(),
+      milestoneKm: (data['milestoneKm'] as num?)?.toDouble(),
+      lateKm: (data['lateKm'] as num?)?.toInt(),
+      garageName: str('garageName'),
+      garageContact: str('garageContactNumber'),
+      doneByUid: str('submittedBy'),
+      doneByName: str('submittedByName'),
+      submittedAt: _maintTs(data['submittedAt']),
+      decidedByUid: str('decidedBy'),
+      decidedByName: str('decidedByName'),
+      decidedAt: _maintTs(data['decidedAt']),
+      returnReason: str('returnReason'),
+      note: str('note'),
+      itemsDone: done,
+      itemsNotDone: notDone,
+      optionalItems: [
+        for (final m in maps('extraItems'))
+          (name: (m['name'] ?? '').toString(), costCents: (m['costCents'] as num?)?.toInt() ?? 0),
+      ],
+      totalCents: (data['totalPriceCents'] as num?)?.toInt() ?? 0,
+      photos: maps('photos'),
+      voices: maps('voices'),
+    );
+  }
+
+  String get scheduleLabel => scheduleName.isEmpty ? 'On-demand' : scheduleName;
+  int get optionalTotalCents => optionalItems.fold(0, (s, e) => s + e.costCents);
+
+  // "5 done · 1 not done · 2 optional"
+  String get summary => [
+        '${itemsDone.length} done',
+        if (itemsNotDone.isNotEmpty) '${itemsNotDone.length} not done',
+        '${optionalItems.length} optional',
+      ].join(' · ');
+}
+
+// Display status for both kinds — the Approval Center status filter.
+class MaintenanceStatus {
+  static const pending = 'PENDING';
+  static const approved = 'APPROVED';
+  static const returned = 'RETURNED';
+  static const rejected = 'REJECTED';
+  static const inProgress = 'IN PROGRESS';
+  static const open = 'OPEN';
+}
+
+class MaintenanceType {
+  static const repair = 'REPAIR';
+  static const service = 'SERVICE';
+}
+
+class MaintenanceRow {
+  final String type;
+  final String id;
+  final Map<String, dynamic> data;
+  const MaintenanceRow._(this.type, this.id, this.data);
+
+  factory MaintenanceRow.repair(String id, Map<String, dynamic> data) =>
+      MaintenanceRow._(MaintenanceType.repair, id, data);
+  factory MaintenanceRow.service(String id, Map<String, dynamic> data) =>
+      MaintenanceRow._(MaintenanceType.service, id, data);
+
+  bool get isRepair => type == MaintenanceType.repair;
+  RepairRow get repair => RepairRow(id, data);
+  ServiceRecordDetails get service => ServiceRecordDetails.fromData(data);
+
+  String _s(String f) => (data[f] ?? '').toString().trim();
+
+  String get code => isRepair ? _s('code') : _s('recordNo');
+  String get truck => _s('vehicleNumber');
+  String get rawStatus => isRepair ? _s('status') : (data['status'] == null ? ServiceRecordStatus.submitted : _s('status'));
+
+  String get categoryOrSchedule {
+    if (!isRepair) return service.scheduleLabel;
+    final r = repair;
+    return r.categoryName.isNotEmpty ? r.categoryName : r.categoryCode;
+  }
+
+  String get summary => isRepair ? _s('description') : service.summary;
+
+  String get statusLabel {
+    if (isRepair) {
+      switch (rawStatus) {
+        case RepairItemStatus.donePendingApproval:
+          return MaintenanceStatus.pending;
+        case RepairItemStatus.completed:
+          return MaintenanceStatus.approved;
+        case RepairItemStatus.returned:
+          return MaintenanceStatus.returned;
+        case RepairItemStatus.rejected:
+          return MaintenanceStatus.rejected;
+        case RepairItemStatus.inProgress:
+          return MaintenanceStatus.inProgress;
+        default:
+          return MaintenanceStatus.open;
+      }
+    }
+    switch (rawStatus) {
+      case ServiceRecordStatus.approved:
+        return MaintenanceStatus.approved;
+      case ServiceRecordStatus.returned:
+        return MaintenanceStatus.returned;
+      default:
+        return MaintenanceStatus.pending;
+    }
+  }
+
+  bool get isPending => statusLabel == MaintenanceStatus.pending;
+
+  // Who asked for the decision: the technician who marked the repair done
+  // (else whoever reported it); the mechanic who submitted the service.
+  String? get requestedByUid {
+    if (!isRepair) return data['submittedBy'] as String?;
+    return (data['doneBy'] ?? data['reportedBy']) as String?;
+  }
+
+  String? get requestedByStoredName =>
+      isRepair ? (data['doneBy'] == null ? data['reportedByName'] as String? : null) : data['submittedByName'] as String?;
+
+  DateTime? get requestedAt => isRepair
+      ? (_maintTs(data['doneAt']) ?? _maintTs(data['reportedAt']))
+      : _maintTs(data['submittedAt']);
+
+  // History's Date column: service date / reported date.
+  DateTime? get date => isRepair ? _maintTs(data['reportedAt']) : _maintTs(data['serviceDate']);
+
+  int? get amountCents =>
+      isRepair ? (data['costCents'] as num?)?.toInt() : (data['totalPriceCents'] as num?)?.toInt();
+
+  double? get km => isRepair
+      ? ((data['currentKm'] ?? data['km']) as num?)?.toDouble()
+      : service.km;
+
+  // Decision (approve / return / reject) — who and when.
+  String? get decidedByUid {
+    if (!isRepair) return data['decidedBy'] as String?;
+    switch (rawStatus) {
+      case RepairItemStatus.completed:
+        return data['completedBy'] as String?;
+      case RepairItemStatus.returned:
+        return data['returnedBy'] as String?;
+      case RepairItemStatus.rejected:
+        return data['rejectedBy'] as String?;
+    }
+    return null;
+  }
+
+  String? get decidedByStoredName => isRepair ? null : data['decidedByName'] as String?;
+
+  DateTime? get decidedAt {
+    if (!isRepair) return _maintTs(data['decidedAt']);
+    switch (rawStatus) {
+      case RepairItemStatus.completed:
+        return _maintTs(data['completedAt']);
+      case RepairItemStatus.returned:
+        return _maintTs(data['returnedAt']);
+      case RepairItemStatus.rejected:
+        // No rejectedAt field; the reject write also sets updatedAt.
+        return _maintTs(data['rejectedAt'] ?? data['updatedAt']);
+    }
+    return null;
+  }
+
+  // Only an APPROVED record has an approver.
+  bool get isApproved => statusLabel == MaintenanceStatus.approved;
+}
+
+int compareMaintenanceNewestFirst(MaintenanceRow a, MaintenanceRow b) {
+  final at = a.date, bt = b.date;
+  if (at != null && bt != null && at != bt) return bt.compareTo(at);
+  if (at == null && bt != null) return 1;
+  if (at != null && bt == null) return -1;
+  return a.code.compareTo(b.code);
+}
+
+// Pending first, then newest request first.
+int compareMaintenanceForApproval(MaintenanceRow a, MaintenanceRow b) {
+  final p = (a.isPending ? 0 : 1).compareTo(b.isPending ? 0 : 1);
+  if (p != 0) return p;
+  final at = a.requestedAt, bt = b.requestedAt;
+  if (at != null && bt != null && at != bt) return bt.compareTo(at);
+  if (at == null && bt != null) return 1;
+  if (at != null && bt == null) return -1;
+  return a.code.compareTo(b.code);
+}
+
+const String kMaintenanceFilterAll = 'ALL';
+
+List<MaintenanceRow> filterMaintenanceRows(
+  List<MaintenanceRow> rows, {
+  String type = kMaintenanceFilterAll,
+  String status = kMaintenanceFilterAll,
+  String search = '',
+}) {
+  final q = search.trim().toUpperCase();
+  return rows.where((r) {
+    if (type != kMaintenanceFilterAll && r.type != type) return false;
+    if (status != kMaintenanceFilterAll && r.statusLabel != status) return false;
+    if (q.isNotEmpty &&
+        !r.code.toUpperCase().contains(q) &&
+        !r.truck.toUpperCase().contains(q) &&
+        !vehicleMatchKey(r.truck).contains(vehicleMatchKey(q)) &&
+        !r.summary.toUpperCase().contains(q) &&
+        !r.categoryOrSchedule.toUpperCase().contains(q)) {
+      return false;
+    }
+    return true;
+  }).toList();
+}
+
+Color maintenanceStatusColor(String label) {
+  switch (label) {
+    case MaintenanceStatus.pending:
+      return AppColors.warning;
+    case MaintenanceStatus.approved:
+      return AppColors.success;
+    case MaintenanceStatus.returned:
+    case MaintenanceStatus.rejected:
+      return AppColors.danger;
+    case MaintenanceStatus.inProgress:
+      return AppColors.info;
+    default:
+      return AppColors.textMuted;
+  }
+}
+
+enum MaintCol {
+  code,
+  type,
+  truck,
+  date,
+  categoryOrSchedule,
+  summary,
+  requestedBy,
+  requestedDate,
+  amount,
+  status,
+  km,
+  garageOrDoneBy,
+  decidedBy,
+  decidedDate,
+  approvedBy,
+  approvedDate,
+}
+
+typedef MaintNameOf = String Function(String? uid, String? storedName);
+
+// Column columns (A): Approval Center ALL (TABLE).
+const List<MaintCol> kApprovalCenterTableColumns = [
+  MaintCol.code,
+  MaintCol.type,
+  MaintCol.truck,
+  MaintCol.categoryOrSchedule,
+  MaintCol.summary,
+  MaintCol.requestedBy,
+  MaintCol.requestedDate,
+  MaintCol.amount,
+  MaintCol.status,
+  MaintCol.decidedBy,
+  MaintCol.decidedDate,
+];
+
+// Columns (B): Repair History, Repairs + Services.
+const List<MaintCol> kTruckHistoryTableColumns = [
+  MaintCol.date,
+  MaintCol.type,
+  MaintCol.code,
+  MaintCol.summary,
+  MaintCol.status,
+  MaintCol.km,
+  MaintCol.garageOrDoneBy,
+  MaintCol.amount,
+  MaintCol.approvedBy,
+  MaintCol.approvedDate,
+];
+
+List<DataTableColumn<MaintenanceRow>> maintenanceTableColumns(
+  List<MaintCol> cols, {
+  required MaintNameOf nameOf,
+}) {
+  String dash(String s) => s.isEmpty ? '-' : s;
+  String requestedBy(MaintenanceRow r) => nameOf(r.requestedByUid, r.requestedByStoredName);
+  String decidedBy(MaintenanceRow r) =>
+      r.decidedByUid == null && r.decidedByStoredName == null ? '-' : nameOf(r.decidedByUid, r.decidedByStoredName);
+  String approvedBy(MaintenanceRow r) => r.isApproved ? decidedBy(r) : '-';
+  String garageOrDoneBy(MaintenanceRow r) {
+    final g = r.isRepair ? r.repair.garageName : r.service.garageName;
+    if (g.isNotEmpty) return g;
+    if (r.isRepair) {
+      final by = r.repair.doneByUid ?? r.repair.startedByUid;
+      return by == null ? '-' : nameOf(by, null);
+    }
+    return dash(r.service.doneByName);
+  }
+
+  String kmText(MaintenanceRow r) => r.km == null ? '-' : r.km!.toStringAsFixed(0);
+  int ms(DateTime? d) => d?.millisecondsSinceEpoch ?? 0;
+  Widget txt(String s, {bool bold = false}) => Text(
+        s.isEmpty ? '—' : s,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: bold ? const TextStyle(fontWeight: FontWeight.w700) : null,
+      );
+
+  DataTableColumn<MaintenanceRow> col(MaintCol c) {
+    switch (c) {
+      case MaintCol.code:
+        return DataTableColumn(
+          label: 'Code',
+          width: 130,
+          cellBuilder: (_, r) => txt(r.code, bold: true),
+          compare: (a, b) => a.code.compareTo(b.code),
+          exportValue: (r) => dash(r.code),
+        );
+      case MaintCol.type:
+        return DataTableColumn(
+          label: 'Type',
+          width: 95,
+          cellBuilder: (_, r) => DataTableStatusChip(
+            label: r.type,
+            color: r.isRepair ? AppColors.navy : AppColors.info,
+          ),
+          compare: (a, b) => a.type.compareTo(b.type),
+          exportValue: (r) => r.isRepair ? 'Repair' : 'Service',
+        );
+      case MaintCol.truck:
+        return DataTableColumn(
+          label: 'Truck',
+          width: 110,
+          cellBuilder: (_, r) => txt(r.truck),
+          compare: (a, b) => a.truck.compareTo(b.truck),
+          exportValue: (r) => dash(r.truck),
+        );
+      case MaintCol.date:
+        return DataTableColumn(
+          label: 'Date',
+          width: 110,
+          isDate: true,
+          cellBuilder: (_, r) => Text(formatTableDate(r.date)),
+          compare: (a, b) => ms(a.date).compareTo(ms(b.date)),
+          exportValue: (r) => formatTableDate(r.date),
+        );
+      case MaintCol.categoryOrSchedule:
+        return DataTableColumn(
+          label: 'Category / Schedule',
+          width: 160,
+          cellBuilder: (_, r) => txt(r.categoryOrSchedule),
+          compare: (a, b) => a.categoryOrSchedule.compareTo(b.categoryOrSchedule),
+          exportValue: (r) => dash(r.categoryOrSchedule),
+        );
+      case MaintCol.summary:
+        return DataTableColumn(
+          label: 'Description / Summary',
+          width: 230,
+          cellBuilder: (_, r) => txt(r.isRepair ? r.summary : '${r.categoryOrSchedule} — ${r.summary}'),
+          compare: (a, b) => a.summary.compareTo(b.summary),
+          exportValue: (r) => dash(r.isRepair ? r.summary : '${r.categoryOrSchedule} - ${r.summary}'),
+        );
+      case MaintCol.requestedBy:
+        return DataTableColumn(
+          label: 'Requested by',
+          width: 140,
+          cellBuilder: (_, r) => txt(requestedBy(r)),
+          compare: (a, b) => requestedBy(a).compareTo(requestedBy(b)),
+          exportValue: requestedBy,
+        );
+      case MaintCol.requestedDate:
+        return DataTableColumn(
+          label: 'Requested date',
+          width: 120,
+          isDate: true,
+          cellBuilder: (_, r) => Text(formatTableDate(r.requestedAt)),
+          compare: (a, b) => ms(a.requestedAt).compareTo(ms(b.requestedAt)),
+          exportValue: (r) => formatTableDate(r.requestedAt),
+        );
+      case MaintCol.amount:
+        return DataTableColumn(
+          label: 'Amount',
+          width: 120,
+          numeric: true,
+          cellBuilder: (_, r) => Text(_moneyCentsText(r.amountCents)),
+          compare: (a, b) => (a.amountCents ?? -1).compareTo(b.amountCents ?? -1),
+          exportValue: (r) => _moneyCentsText(r.amountCents),
+        );
+      case MaintCol.status:
+        return DataTableColumn(
+          label: 'Status',
+          width: 125,
+          cellBuilder: (_, r) =>
+              DataTableStatusChip(label: r.statusLabel, color: maintenanceStatusColor(r.statusLabel)),
+          compare: (a, b) => (a.isPending ? 0 : 1).compareTo(b.isPending ? 0 : 1) != 0
+              ? (a.isPending ? 0 : 1).compareTo(b.isPending ? 0 : 1)
+              : a.statusLabel.compareTo(b.statusLabel),
+          exportValue: (r) => r.statusLabel,
+        );
+      case MaintCol.km:
+        return DataTableColumn(
+          label: 'Km',
+          width: 95,
+          numeric: true,
+          cellBuilder: (_, r) => Text(kmText(r)),
+          compare: (a, b) => (a.km ?? -1).compareTo(b.km ?? -1),
+          exportValue: kmText,
+        );
+      case MaintCol.garageOrDoneBy:
+        return DataTableColumn(
+          label: 'Garage / Done by',
+          width: 150,
+          cellBuilder: (_, r) => txt(garageOrDoneBy(r)),
+          compare: (a, b) => garageOrDoneBy(a).compareTo(garageOrDoneBy(b)),
+          exportValue: garageOrDoneBy,
+        );
+      case MaintCol.decidedBy:
+        return DataTableColumn(
+          label: 'Approved / decided by',
+          width: 160,
+          cellBuilder: (_, r) => txt(decidedBy(r)),
+          compare: (a, b) => decidedBy(a).compareTo(decidedBy(b)),
+          exportValue: decidedBy,
+        );
+      case MaintCol.decidedDate:
+        return DataTableColumn(
+          label: 'Decision date',
+          width: 120,
+          cellBuilder: (_, r) => Text(formatTableDate(r.decidedAt)),
+          compare: (a, b) => ms(a.decidedAt).compareTo(ms(b.decidedAt)),
+          exportValue: (r) => formatTableDate(r.decidedAt),
+        );
+      case MaintCol.approvedBy:
+        return DataTableColumn(
+          label: 'Approved by',
+          width: 140,
+          cellBuilder: (_, r) => txt(approvedBy(r)),
+          compare: (a, b) => approvedBy(a).compareTo(approvedBy(b)),
+          exportValue: approvedBy,
+        );
+      case MaintCol.approvedDate:
+        return DataTableColumn(
+          label: 'Approved date',
+          width: 120,
+          cellBuilder: (_, r) => Text(r.isApproved ? formatTableDate(r.decidedAt) : '-'),
+          compare: (a, b) =>
+              ms(a.isApproved ? a.decidedAt : null).compareTo(ms(b.isApproved ? b.decidedAt : null)),
+          exportValue: (r) => r.isApproved ? formatTableDate(r.decidedAt) : '-',
+        );
+    }
+  }
+
+  return [for (final c in cols) col(c)];
+}
+
+// DETAILED export: one section per row, same order as the summary table.
+List<TableExportSection> buildMaintenanceDetailSections(
+  List<MaintenanceRow> rows, {
+  required MaintNameOf nameOf,
+}) {
+  String dash(String s) => s.isEmpty ? '-' : s;
+  final out = <TableExportSection>[];
+  for (final r in rows) {
+    final decided = r.decidedByUid == null && r.decidedByStoredName == null
+        ? '-'
+        : nameOf(r.decidedByUid, r.decidedByStoredName);
+    if (!r.isRepair) {
+      final d = r.service;
+      out.add(TableExportSection(
+        title: 'SERVICE ${dash(d.recordNo)} - ${dash(d.vehicleNumber)} - ${d.scheduleLabel}',
+        lines: [
+          'Date: ${formatTableDate(d.serviceDate)}   Km: ${d.km?.toStringAsFixed(0) ?? '-'}'
+              '${d.milestoneKm == null ? '' : '   Milestone: ${d.milestoneKm!.toStringAsFixed(0)} km'}'
+              '${d.lateKm == null ? '' : '   Late by: ${d.lateKm} km'}',
+          'Done by: ${nameOf(d.doneByUid.isEmpty ? null : d.doneByUid, d.doneByName.isEmpty ? null : d.doneByName)}'
+              '   Submitted: ${_maintDateTime(d.submittedAt)}',
+          'Garage: ${dash(d.garageName)}${d.garageContact.isEmpty ? '' : ' (${d.garageContact})'}',
+          'Status: ${r.statusLabel}   Approved / decided by: $decided   Decision: ${_maintDateTime(d.decidedAt)}',
+          if (d.returnReason.isNotEmpty) 'Return reason: ${d.returnReason}',
+          'Notes: ${d.note.isEmpty ? 'None' : d.note}',
+          'Tests / checks: none recorded (the service form has no test fields)',
+          'Photos: ${d.photos.length}   Voice notes: ${d.voices.length}',
+          'Total cost: ${_moneyCentsText(d.totalCents)}',
+        ],
+        tables: [
+          TableExportSubTable(
+            title: 'Items done',
+            headers: const ['Item', 'Note'],
+            rows: [for (final i in d.itemsDone) [i.name, dash(i.note)]],
+          ),
+          if (d.itemsNotDone.isNotEmpty)
+            TableExportSubTable(
+              title: 'Items NOT done',
+              headers: const ['Item', 'Reason', 'Note'],
+              rows: [for (final i in d.itemsNotDone) [i.name, dash(i.reason), dash(i.note)]],
+            ),
+          TableExportSubTable(
+            title: 'Optional items',
+            headers: const ['Item', 'Cost'],
+            rows: [for (final i in d.optionalItems) [i.name, _moneyCentsText(i.costCents)]],
+          ),
+        ],
+      ));
+    } else {
+      final rr = r.repair;
+      final parts = rr.partsUsed.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList();
+      final photoCount = ((r.data['photos'] as List?)?.length ?? 0) + rr.afterPhotos.length;
+      final workedBy = rr.doneByUid ?? rr.startedByUid;
+      out.add(TableExportSection(
+        title: 'REPAIR ${dash(rr.code)} - ${dash(rr.vehicleNumber)} - ${dash(r.categoryOrSchedule)}',
+        lines: [
+          'Reported: ${_maintDateTime(rr.reportedAt)} by ${nameOf(rr.reportedByUid, rr.reportedByName.isEmpty ? null : rr.reportedByName)}'
+              '${rr.severity.isEmpty ? '' : '   Severity: ${rr.severity}'}',
+          'Problem: ${dash(rr.description)}',
+          'Work done: ${rr.technicalNote.isEmpty ? 'None recorded' : rr.technicalNote}',
+          'Worked by: ${workedBy == null ? '-' : nameOf(workedBy, null)}   Done: ${_maintDateTime(rr.doneAt)}',
+          'Garage: ${dash(rr.garageName)}${rr.garageContact.isEmpty ? '' : ' (${rr.garageContact})'}',
+          'Status: ${r.statusLabel}   Approved / decided by: $decided   Decision: ${_maintDateTime(r.decidedAt)}',
+          if (rr.returnReason.isNotEmpty) 'Return reason: ${rr.returnReason}',
+          if (rr.rejectReason.isNotEmpty) 'Reject reason: ${rr.rejectReason}',
+          'Photos: $photoCount',
+          'Cost: ${_moneyCentsText(rr.costCents)}',
+        ],
+        tables: [
+          TableExportSubTable(
+            title: 'Parts used',
+            headers: const ['Part', 'Qty', 'Price', 'Where bought'],
+            rows: [
+              for (final p in parts)
+                [
+                  (p['name'] ?? p['description'] ?? '').toString(),
+                  (p['qty'] ?? '').toString(),
+                  _moneyCentsText(((p['priceCents'] ?? p['costCents']) as num?)?.toInt()),
+                  dash((p['whereBought'] ?? '').toString()),
+                ],
+            ],
+          ),
+        ],
+      ));
+    }
+  }
+  return out;
+}
+
+void openMaintenanceRow(
+  BuildContext context,
+  MaintenanceRow r, {
+  FirebaseFirestore? firestoreOverride,
+  String? currentUidOverride,
+}) {
+  if (r.isRepair) {
+    showRepairRowDetails(context, r.repair, firestoreOverride: firestoreOverride);
+  } else {
+    pushWebAware(
+      context,
+      ServiceApprovalDetailScreen(
+        recordId: r.id,
+        firestoreOverride: firestoreOverride,
+        currentUidOverride: currentUidOverride,
+      ),
+    );
+  }
+}
+
+// Approval Center ALL (TABLE) tab: repairs awaiting / past final approval
+// plus every service record, one table. APPROVE / RETURN for a pending
+// repair is the same _FinalApprovalActions the REPAIRS tab uses; a pending
+// service opens ServiceApprovalDetailScreen (its decision stays there,
+// next to the full record). Each half needs its own permission (APPROVE /
+// SERVICE_APPROVE) — a user without one simply doesn't get those rows.
+class ApprovalCenterTableView extends StatefulWidget {
+  final FirebaseFirestore? firestoreOverride;
+  final String? currentUidOverride;
+  const ApprovalCenterTableView({super.key, this.firestoreOverride, this.currentUidOverride});
+
+  @override
+  State<ApprovalCenterTableView> createState() => _ApprovalCenterTableViewState();
+}
+
+class _ApprovalCenterTableViewState extends State<ApprovalCenterTableView> {
+  FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
+  String? get _uid => widget.currentUidOverride ?? FirebaseAuth.instance.currentUser?.uid;
+
+  late final Future<({bool repairs, bool services})> _permFuture = () async {
+    final r = await Future.wait([
+      _currentUserHasRepairPerm(kPermApprove, db: _db, uidOverride: _uid),
+      _currentUserHasRepairPerm(kPermServiceApprove, db: _db, uidOverride: _uid),
+    ]);
+    return (repairs: r[0], services: r[1]);
+  }();
+
+  Stream<QuerySnapshot>? _repairStream;
+  Stream<QuerySnapshot>? _serviceStream;
+
+  final _searchController = TextEditingController();
+  String _search = '';
+  String _status = kMaintenanceFilterAll;
+  String _type = kMaintenanceFilterAll;
+  final _table = DataTableController<MaintenanceRow>();
+  late final UserDirectory _users = UserDirectory.of(db: widget.firestoreOverride);
+
+  void _onUsersChanged() {
+    if (mounted) setState(() {});
+  }
+
+  String _nameOf(String? uid, String? stored) => _users.nameOf(uid, storedName: stored);
+
+  @override
+  void initState() {
+    super.initState();
+    _users.version.addListener(_onUsersChanged);
+  }
+
+  @override
+  void dispose() {
+    _users.version.removeListener(_onUsersChanged);
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _ensureStreams(({bool repairs, bool services}) perms) {
+    if (perms.repairs && _repairStream == null) {
+      // Single-field whereIn — no composite index.
+      _repairStream = timeoutFirstEventOnly(
+        _db.collection('repairs').where('status', whereIn: const [
+          RepairItemStatus.donePendingApproval,
+          RepairItemStatus.completed,
+          RepairItemStatus.returned,
+          RepairItemStatus.rejected,
+        ]).snapshots(),
+        const Duration(seconds: 15),
+        onTimeout: () => TimeoutException('Taking too long to load repairs.'),
+      );
+    }
+    if (perms.services && _serviceStream == null) {
+      _serviceStream = timeoutFirstEventOnly(
+        _db.collection('service_records').snapshots(),
+        const Duration(seconds: 15),
+        onTimeout: () => TimeoutException('Taking too long to load services.'),
+      );
+    }
+  }
+
+  Widget _stream(Stream<QuerySnapshot>? stream, Widget Function(List<QueryDocumentSnapshot>?) builder) {
+    if (stream == null) return builder(const []);
+    return StreamBuilder<QuerySnapshot>(
+      stream: stream,
+      builder: (context, snap) {
+        if (snap.hasError) {
+          return ErrorState(
+            message: snap.error is TimeoutException ? 'Taking too long — RETRY' : 'Failed to load: ${snap.error}',
+            onRetry: () => setState(() {
+              _repairStream = null;
+              _serviceStream = null;
+            }),
+          );
+        }
+        return builder(snap.hasData ? snap.data!.docs : null);
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<({bool repairs, bool services})>(
+      future: _permFuture,
+      builder: (context, permSnap) {
+        if (permSnap.connectionState != ConnectionState.done) return const LoadingState();
+        final perms = permSnap.data ?? (repairs: false, services: false);
+        if (!perms.repairs && !perms.services) {
+          return const EmptyState(
+            icon: Icons.lock_outline,
+            title: 'NO ACCESS',
+            hint: 'ASK THE ADMIN TO GRANT THIS TRUCK REPAIR PERMISSION',
+          );
+        }
+        _ensureStreams(perms);
+        return _stream(_repairStream, (repairDocs) {
+          return _stream(_serviceStream, (serviceDocs) {
+            if (repairDocs == null || serviceDocs == null) return const LoadingState();
+            final all = [
+              for (final d in repairDocs) MaintenanceRow.repair(d.id, d.data() as Map<String, dynamic>),
+              for (final d in serviceDocs) MaintenanceRow.service(d.id, d.data() as Map<String, dynamic>),
+            ]..sort(compareMaintenanceForApproval);
+            return _body(all, perms);
+          });
+        });
+      },
+    );
+  }
+
+  Widget _body(List<MaintenanceRow> all, ({bool repairs, bool services}) perms) {
+    final typed = filterMaintenanceRows(all, type: _type, search: _search);
+    final rows = filterMaintenanceRows(typed, status: _status);
+    int count(String st) => typed.where((r) => r.statusLabel == st).length;
+    final columns = [
+      ...maintenanceTableColumns(kApprovalCenterTableColumns, nameOf: _nameOf),
+      DataTableColumn<MaintenanceRow>(
+        label: 'Actions',
+        width: 230,
+        cellBuilder: (_, r) {
+          if (!r.isPending) return const SizedBox.shrink();
+          if (r.isRepair) {
+            return _FinalApprovalActions(
+              repairId: r.id,
+              data: r.data,
+              firestoreOverride: widget.firestoreOverride,
+              currentUidOverride: widget.currentUidOverride,
+            );
+          }
+          return TextButton(
+            key: ValueKey('approval-table-review-${r.id}'),
+            style: _kTableButtonStyle,
+            onPressed: () => openMaintenanceRow(
+              context,
+              r,
+              firestoreOverride: widget.firestoreOverride,
+              currentUidOverride: widget.currentUidOverride,
+            ),
+            child: const Text('REVIEW & DECIDE'),
+          );
+        },
+      ),
+    ];
+    final filterLines = describeTableFilters(
+      statusLabel: _status,
+      search: _search,
+      extra: {if (_type != kMaintenanceFilterAll) 'Type': _type},
+    );
+    return Padding(
+      padding: const EdgeInsets.all(AppSpacing.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          DataTableToolbar(
+            searchController: _searchController,
+            searchHint: 'Search code, truck or description',
+            onSearchChanged: (v) => setState(() => _search = v),
+            selectedFilter: _status,
+            onFilterChanged: (v) => setState(() => _status = v),
+            filters: [
+              DataTableFilterOption(value: kMaintenanceFilterAll, label: 'ALL', count: typed.length),
+              DataTableFilterOption(
+                value: MaintenanceStatus.pending,
+                label: 'PENDING',
+                count: count(MaintenanceStatus.pending),
+                color: AppColors.warning,
+              ),
+              DataTableFilterOption(
+                value: MaintenanceStatus.approved,
+                label: 'APPROVED',
+                count: count(MaintenanceStatus.approved),
+                color: AppColors.success,
+              ),
+              DataTableFilterOption(
+                value: MaintenanceStatus.returned,
+                label: 'RETURNED',
+                count: count(MaintenanceStatus.returned),
+                color: AppColors.danger,
+              ),
+              if (perms.repairs)
+                DataTableFilterOption(
+                  value: MaintenanceStatus.rejected,
+                  label: 'REJECTED',
+                  count: count(MaintenanceStatus.rejected),
+                  color: AppColors.textMuted,
+                ),
+            ],
+            showDetailedExport: true,
+            onExport: (f) => exportDataTable<MaintenanceRow>(
+              context,
+              format: f,
+              controller: _table,
+              title: 'Approval Center - Repairs and Services',
+              filters: filterLines,
+              db: widget.firestoreOverride,
+              uid: widget.currentUidOverride,
+              detailSections: (rows) => buildMaintenanceDetailSections(rows, nameOf: _nameOf),
+            ),
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          _MaintenanceTypeChips(
+            value: _type,
+            onChanged: (v) => setState(() => _type = v),
+            keyPrefix: 'approval-table-type',
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          Expanded(
+            child: DataTableView<MaintenanceRow>(
+              rows: rows,
+              columns: columns,
+              rowHeight: 58,
+              controller: _table,
+              resetPageKey: '$_type|$_status|$_search',
+              rowKey: (r) => '${r.type}/${r.id}',
+              onRowTap: (r) => openMaintenanceRow(
+                context,
+                r,
+                firestoreOverride: widget.firestoreOverride,
+                currentUidOverride: widget.currentUidOverride,
+              ),
+              emptyState: const EmptyState(icon: Icons.filter_alt_off, title: 'NOTHING MATCHES THIS FILTER'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MaintenanceTypeChips extends StatelessWidget {
+  final String value;
+  final ValueChanged<String> onChanged;
+  final String keyPrefix;
+  const _MaintenanceTypeChips({required this.value, required this.onChanged, required this.keyPrefix});
+
+  @override
+  Widget build(BuildContext context) {
+    const options = [
+      (kMaintenanceFilterAll, 'ALL TYPES'),
+      (MaintenanceType.repair, 'REPAIRS'),
+      (MaintenanceType.service, 'SERVICES'),
+    ];
+    return Wrap(
+      spacing: 6,
+      runSpacing: 6,
+      children: [
+        for (final o in options)
+          ChoiceChip(
+            key: ValueKey('$keyPrefix-${o.$1}'),
+            label: Text(o.$2),
+            selected: value == o.$1,
+            onSelected: (_) => onChanged(o.$1),
+            visualDensity: VisualDensity.compact,
+          ),
+      ],
+    );
+  }
+}
+
 class ApprovalCenterScreen extends StatefulWidget {
   final FirebaseFirestore? firestoreOverride;
   final String? currentUidOverride;
@@ -59603,7 +60663,7 @@ class _ApprovalCenterScreenState extends State<ApprovalCenterScreen>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
+    _tabController = TabController(length: 3, vsync: this);
   }
 
   @override
@@ -59621,6 +60681,10 @@ class _ApprovalCenterScreenState extends State<ApprovalCenterScreen>
         foregroundColor: Colors.white,
         bottom: TabBar(
           controller: _tabController,
+          // Three tabs (REPAIRS / SERVICE / ALL (TABLE)) don't fit a phone
+          // width with their badges — scroll sideways there only.
+          isScrollable: MediaQuery.sizeOf(context).width < 600,
+          tabAlignment: MediaQuery.sizeOf(context).width < 600 ? TabAlignment.start : null,
           tabs: [
             Tab(
               child: Row(
@@ -59649,6 +60713,7 @@ class _ApprovalCenterScreenState extends State<ApprovalCenterScreen>
                 ],
               ),
             ),
+            const Tab(key: ValueKey('approval-center-table-tab'), text: 'ALL (TABLE)'),
           ],
         ),
       ),
@@ -59660,6 +60725,10 @@ class _ApprovalCenterScreenState extends State<ApprovalCenterScreen>
             currentUidOverride: widget.currentUidOverride,
           ),
           ServiceApprovalListScreen(
+            firestoreOverride: widget.firestoreOverride,
+            currentUidOverride: widget.currentUidOverride,
+          ),
+          ApprovalCenterTableView(
             firestoreOverride: widget.firestoreOverride,
             currentUidOverride: widget.currentUidOverride,
           ),
@@ -60477,6 +61546,10 @@ Future<void> exportDataTable<T>(
   List<String> filters = const [],
   FirebaseFirestore? db,
   String? uid,
+  List<String> extraHeaderLines = const [],
+  // Only used for DataTableToolbar.exportPdfDetailed: item-level sections
+  // for the exported rows (same rows/order as the summary table).
+  List<TableExportSection> Function(List<T> rows)? detailSections,
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
   if (!controller.isAttached) {
@@ -60485,15 +61558,22 @@ Future<void> exportDataTable<T>(
   }
   try {
     final by = await currentUserExportLabel(db: db, uid: uid);
+    final detailed = format == DataTableToolbar.exportPdfDetailed;
+    final rows = controller.sortedRows;
     final export = buildTableExport<T>(
-      title: title,
+      title: detailed ? '$title (Detailed)' : title,
       columns: controller.columns,
-      rows: controller.sortedRows,
+      rows: rows,
       generatedBy: by,
       filters: filters,
       sortDescription: controller.sortDescription,
+      // Colombo wall-clock time, whatever the device's timezone.
+      now: colomboWallClock(DateTime.now()),
+      timeZoneLabel: kDailyCheckTimezone,
+      extraHeaderLines: extraHeaderLines,
+      sections: detailed && detailSections != null ? detailSections(rows) : const [],
     );
-    if (format == DataTableToolbar.exportPdf) {
+    if (format == DataTableToolbar.exportPdf || detailed) {
       await exportTablePdf(export);
     } else {
       await exportTablePng(export);
@@ -63408,6 +64488,98 @@ class _ServiceApprovalListScreenState extends State<ServiceApprovalListScreen> {
   }
 }
 
+// Service approval detail sections — read-only, from ServiceRecordDetails
+// (exactly what ServiceRecordFormScreen saved; nothing is invented).
+class ServiceRecordDetailsSections extends StatelessWidget {
+  final ServiceRecordDetails details;
+  final WidgetBuilder? photosBuilder;
+  const ServiceRecordDetailsSections({super.key, required this.details, this.photosBuilder});
+
+  Widget _section(String title, String keyName, List<Widget> children, {String? emptyText}) {
+    return Padding(
+      key: ValueKey('service-detail-section-$keyName'),
+      padding: const EdgeInsets.only(bottom: AppSpacing.md),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SectionHeader(title: title),
+          const SizedBox(height: AppSpacing.sm),
+          if (children.isEmpty)
+            Text(emptyText ?? 'None', style: AppText.caption)
+          else
+            AppCard(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: children),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _line(String text, {String? sub, Color? color, bool bold = false}) => Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(text, style: TextStyle(color: color, fontWeight: bold ? FontWeight.bold : null)),
+            if (sub != null && sub.isNotEmpty) Text(sub, style: AppText.caption),
+          ],
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final d = details;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _section('Items done (${d.itemsDone.length})', 'done', [
+          for (final i in d.itemsDone) _line('✓ ${i.name}', sub: i.note.isEmpty ? null : 'Note: ${i.note}'),
+        ]),
+        if (d.itemsNotDone.isNotEmpty)
+          _section('Items NOT done (${d.itemsNotDone.length})', 'not-done', [
+            for (final i in d.itemsNotDone)
+              _line(
+                '✗ ${i.name} — NOT DONE',
+                color: AppColors.danger,
+                bold: true,
+                sub: [
+                  if (i.reason.isNotEmpty) 'Reason: ${i.reason}',
+                  if (i.note.isNotEmpty) 'Note: ${i.note}',
+                ].join('\n'),
+              ),
+          ]),
+        _section('Optional items (${d.optionalItems.length})', 'optional', [
+          for (final i in d.optionalItems)
+            _line('+ ${i.name}${i.costCents > 0 ? ' — ${_moneyCentsText(i.costCents)}' : ''}'),
+          if (d.optionalItems.isNotEmpty)
+            Text('Optional items total: ${_moneyCentsText(d.optionalTotalCents)}', style: AppText.caption),
+        ]),
+        _section('Tests / checks', 'tests', const [],
+            emptyText: 'None recorded — the service form has no test / check fields.'),
+        _section('Notes', 'notes', [
+          if (d.note.isNotEmpty) Text(d.note, style: AppText.body),
+        ]),
+        _section(
+          'Photos (${d.photos.length})${d.voices.isEmpty ? '' : ' · Voice notes (${d.voices.length})'}',
+          'photos',
+          [
+            if ((d.photos.isNotEmpty || d.voices.isNotEmpty) && photosBuilder != null) photosBuilder!(context),
+          ],
+        ),
+        AppCard(
+          key: const ValueKey('service-detail-total'),
+          child: Row(
+            children: [
+              Expanded(child: Text('TOTAL COST', style: AppText.section)),
+              Text(_moneyCentsText(d.totalCents), style: AppText.title),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 // ---------------- MANAGEMENT: SERVICE APPROVAL DETAIL ----------------
 class ServiceApprovalDetailScreen extends StatefulWidget {
   final String recordId;
@@ -63601,14 +64773,8 @@ class _ServiceApprovalDetailScreenState extends State<ServiceApprovalDetailScree
           }
           final data = snapshot.data!.data() as Map<String, dynamic>;
           final status = (data['status'] ?? ServiceRecordStatus.submitted).toString();
-          // lineResults (DONE/NOT DONE + reason) is the current shape;
-          // `items` (a flat ticked-id list, no per-line result) is what
-          // records created before the checklist extension still have —
-          // kept readable here rather than migrated, per "never break
-          // existing records".
-          final lineResults = (data['lineResults'] as List?) ?? const [];
-          final legacyItems = (data['items'] as List?) ?? const [];
-          final extraItems = (data['extraItems'] as List?) ?? const [];
+          // lineResults / legacy `items` / extraItems are read by
+          // ServiceRecordDetails.fromData (legacy records stay readable).
           final milestoneKm = (data['milestoneKm'] as num?)?.toDouble();
           final doneKm = (data['doneKm'] as num?)?.toDouble() ??
               (data['currentKm'] as num?)?.toDouble();
@@ -63697,6 +64863,12 @@ class _ServiceApprovalDetailScreenState extends State<ServiceApprovalDetailScree
                               'Schedule: ${data['scheduleName']}',
                               style: AppText.caption,
                             ),
+                          Text(
+                            'Done by: ${(data['submittedByName'] ?? '').toString().isEmpty ? '—' : data['submittedByName']} • '
+                            'Submitted: ${_repairFormatDateTime(data['submittedAt'])}',
+                            key: const ValueKey('service-detail-done-by'),
+                            style: AppText.caption,
+                          ),
                           if (milestoneKm != null && timing != null) ...[
                             const SizedBox(height: 4),
                             Row(
@@ -63739,93 +64911,16 @@ class _ServiceApprovalDetailScreenState extends State<ServiceApprovalDetailScree
                             ),
                           ),
                           const SizedBox(height: AppSpacing.lg),
-                          const SectionHeader(title: 'Checklist Results'),
-                          const SizedBox(height: AppSpacing.sm),
-                          if (lineResults.isEmpty && legacyItems.isEmpty && extraItems.isEmpty)
-                            Text('No items recorded.', style: AppText.caption)
-                          else
-                            AppCard(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  // Current shape — DONE/NOT DONE per line.
-                                  ...lineResults.map((it) {
-                                    final m = it as Map<String, dynamic>;
-                                    final done = m['done'] != false;
-                                    final reason = (m['notDoneReason'] ?? '').toString();
-                                    final note = (m['note'] ?? '').toString();
-                                    return Container(
-                                      margin: const EdgeInsets.only(bottom: 6),
-                                      padding: done
-                                          ? EdgeInsets.zero
-                                          : const EdgeInsets.all(6),
-                                      decoration: done
-                                          ? null
-                                          : BoxDecoration(
-                                              color: AppColors.danger.withOpacity(0.08),
-                                              borderRadius:
-                                                  BorderRadius.circular(AppRadius.chip),
-                                            ),
-                                      child: Column(
-                                        crossAxisAlignment: CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            '${done ? '✓' : '✗'} ${m['name'] ?? ''}'
-                                            '${done ? '' : ' — NOT DONE'}',
-                                            style: TextStyle(
-                                              color: done ? null : AppColors.danger,
-                                              fontWeight:
-                                                  done ? FontWeight.normal : FontWeight.bold,
-                                            ),
-                                          ),
-                                          if (!done && reason.isNotEmpty)
-                                            Text('Reason: $reason', style: AppText.caption),
-                                          if (note.isNotEmpty)
-                                            Text('Note: $note', style: AppText.caption),
-                                        ],
-                                      ),
-                                    );
-                                  }),
-                                  // Pre-checklist-extension records — flat
-                                  // ticked list, no DONE/NOT DONE concept.
-                                  if (lineResults.isEmpty)
-                                    ...legacyItems.map((it) {
-                                      final m = it as Map<String, dynamic>;
-                                      return Padding(
-                                        padding: const EdgeInsets.only(bottom: 4),
-                                        child: Text('✓ ${m['itemName'] ?? ''}'),
-                                      );
-                                    }),
-                                  if (extraItems.isNotEmpty) ...[
-                                    if (lineResults.isNotEmpty || legacyItems.isNotEmpty)
-                                      const Divider(),
-                                    ...extraItems.map((it) {
-                                      final m = it as Map<String, dynamic>;
-                                      final costCents = (m['costCents'] as num?)?.toInt() ?? 0;
-                                      return Padding(
-                                        padding: const EdgeInsets.only(bottom: 4),
-                                        child: Text(
-                                          '+ ${m['name'] ?? ''}'
-                                          '${costCents > 0 ? ' — ${_formatMoney(_centsToMoney(costCents))}' : ''}',
-                                        ),
-                                      );
-                                    }),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          if ((data['note'] ?? '').toString().isNotEmpty) ...[
-                            const SizedBox(height: AppSpacing.lg),
-                            const SectionHeader(title: 'Note'),
-                            const SizedBox(height: AppSpacing.sm),
-                            Text((data['note'] ?? '').toString(), style: AppText.body),
-                          ],
-                          if (photos.isNotEmpty || voices.isNotEmpty) ...[
-                            const SizedBox(height: AppSpacing.lg),
-                            const SectionHeader(title: 'Photos'),
-                            const SizedBox(height: AppSpacing.sm),
-                            _InspectionAttachmentsViewer(photos: photos, voices: voices),
-                          ],
+                          // Every field the service form saved, one section
+                          // each (Items done / not done / Optional / Tests /
+                          // Notes / Photos) so the approver sees exactly
+                          // what was done before deciding.
+                          ServiceRecordDetailsSections(
+                            details: ServiceRecordDetails.fromData(data),
+                            photosBuilder: (context) =>
+                                _InspectionAttachmentsViewer(photos: photos, voices: voices),
+                          ),
+                          const SizedBox(height: AppSpacing.lg),
                           if (status == ServiceRecordStatus.returned &&
                               (data['returnReason'] ?? '').toString().isNotEmpty) ...[
                             const SizedBox(height: AppSpacing.lg),
@@ -73163,7 +74258,9 @@ class _NewTripDialogState extends State<NewTripDialog> {
 // {"truckNumber", "driverName", "cube"} for Supervisor's QR Scan
 // (WorkSessionScreen) to scan and submit a load in one step.
 class VehicleRegistrationScreen extends StatefulWidget {
-  const VehicleRegistrationScreen({super.key});
+  // Test seam only (passed to the Truck tab) — production call sites omit it.
+  final FirebaseFirestore? firestoreOverride;
+  const VehicleRegistrationScreen({super.key, this.firestoreOverride});
 
   @override
   State<VehicleRegistrationScreen> createState() =>
@@ -73190,6 +74287,10 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen>
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        // Compact page chrome (this screen only): 48dp toolbar, 17px title,
+        // 40dp tabs with 13px labels.
+        toolbarHeight: 48,
+        titleTextStyle: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: Colors.white),
         title: const Text('Vehicle Registration'),
         backgroundColor: Colors.deepOrange[800],
         bottom: TabBar(
@@ -73197,15 +74298,20 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen>
           indicatorColor: Colors.white,
           labelColor: Colors.white,
           unselectedLabelColor: Colors.white70,
+          labelStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          unselectedLabelStyle: const TextStyle(fontSize: 13),
           tabs: const [
-            Tab(text: 'Truck Registration'),
-            Tab(text: 'QR Generate'),
+            Tab(height: 40, text: 'Truck Registration'),
+            Tab(height: 40, text: 'QR Generate'),
           ],
         ),
       ),
       body: TabBarView(
         controller: _tabController,
-        children: const [_VehicleRegistrationTab(), _QrGenerateTab()],
+        children: [
+          _VehicleRegistrationTab(firestoreOverride: widget.firestoreOverride),
+          const _QrGenerateTab(),
+        ],
       ),
     );
   }
@@ -73217,7 +74323,8 @@ class _VehicleRegistrationScreenState extends State<VehicleRegistrationScreen>
 // about the other. The QR Generate tab (Tab 2) stays truck-only: bikes have
 // no QR workflow.
 class _VehicleRegistrationTab extends StatefulWidget {
-  const _VehicleRegistrationTab();
+  final FirebaseFirestore? firestoreOverride;
+  const _VehicleRegistrationTab({this.firestoreOverride});
 
   @override
   State<_VehicleRegistrationTab> createState() => _VehicleRegistrationTabState();
@@ -73231,10 +74338,18 @@ class _VehicleRegistrationTabState extends State<_VehicleRegistrationTab> {
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
           child: SizedBox(
             width: double.infinity,
             child: SegmentedButton<bool>(
+              key: const ValueKey('vr-vehicle-type-switch'),
+              // 40dp tall, 13px labels, 16px icons.
+              style: const ButtonStyle(
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                visualDensity: VisualDensity.standard,
+                textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                iconSize: WidgetStatePropertyAll(16),
+              ),
               segments: const [
                 ButtonSegment<bool>(
                   value: false,
@@ -73256,7 +74371,7 @@ class _VehicleRegistrationTabState extends State<_VehicleRegistrationTab> {
         Expanded(
           child: _isBike
               ? const BikeManagementScreen()
-              : const TruckManagementScreen(),
+              : TruckManagementScreen(compact: true, firestoreOverride: widget.firestoreOverride),
         ),
       ],
     );
@@ -73853,10 +74968,232 @@ class _TruckOwnershipScreenState extends State<TruckOwnershipScreen> {
   }
 }
 
+// ---------------- VEHICLE REGISTRATION — COMPACT LAYOUT HELPERS ----------------
+// Used ONLY by Vehicle Registration's Truck Registration tab
+// (TruckManagementScreen(compact: true) + BikeManagementScreen). The
+// standalone Manage Trucks screen (compact: false) and every shared widget /
+// the global theme are untouched. Fields are 40dp tall, buttons 40dp, icon
+// buttons keep a 40x40 tap target.
+const double kVrFieldHeight = 40;
+const TextStyle kVrFieldText = TextStyle(fontSize: 13);
+const TextStyle kVrRowTitle = TextStyle(fontSize: 13, fontWeight: FontWeight.w600);
+const TextStyle kVrRowDetail = TextStyle(fontSize: 12, color: AppColors.textSecondary);
+const TextStyle kVrCaption = TextStyle(fontSize: 11, color: AppColors.textSecondary);
+
+InputDecoration vrInputDecoration(String label, IconData icon, {String? hint, Widget? suffix}) {
+  OutlineInputBorder border(Color c) => OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide(color: c, width: 1),
+      );
+  return InputDecoration(
+    labelText: label,
+    hintText: hint,
+    isDense: true,
+    contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+    labelStyle: const TextStyle(fontSize: 13, color: AppColors.textSecondary),
+    floatingLabelStyle: const TextStyle(fontSize: 12, color: AppColors.primary),
+    hintStyle: const TextStyle(fontSize: 12, color: AppColors.textMuted),
+    prefixIcon: Icon(icon, size: 18),
+    prefixIconConstraints: const BoxConstraints(minWidth: 36, minHeight: kVrFieldHeight),
+    suffixIcon: suffix,
+    suffixIconConstraints: const BoxConstraints(minWidth: 36, minHeight: kVrFieldHeight),
+    border: border(AppColors.border),
+    enabledBorder: border(AppColors.border),
+    focusedBorder: border(AppColors.primary),
+  );
+}
+
+ButtonStyle vrButtonStyle() => ElevatedButton.styleFrom(
+      backgroundColor: Colors.deepOrange[800],
+      foregroundColor: Colors.white,
+      minimumSize: const Size(64, kVrFieldHeight),
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      // Fixed 40dp even when the app theme is VisualDensity.compact (Android).
+      visualDensity: VisualDensity.standard,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+    );
+
+// Small icon (18) with a 40x40 tap target.
+Widget vrIconButton({
+  Key? key,
+  required IconData icon,
+  required String tooltip,
+  required VoidCallback onPressed,
+  Color? color,
+}) =>
+    IconButton(
+      key: key,
+      icon: Icon(icon, size: 18, color: color),
+      tooltip: tooltip,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+      style: IconButton.styleFrom(tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+      onPressed: onPressed,
+    );
+
+String vrNumberText(Object? v) {
+  if (v is! num) return '';
+  return v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+}
+
+// Search box + "Add" toggle (+ optional extra action) on one 40dp row, at the
+// top of the tab so the search results list starts right under it.
+class VrSearchToolbar extends StatelessWidget {
+  final TextEditingController controller;
+  final String label;
+  final String query;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onClear;
+  final String addLabel;
+  final bool addOpen;
+  final VoidCallback onToggleAdd;
+  final Key searchKey;
+  final Key addToggleKey;
+  final Widget? trailing;
+  const VrSearchToolbar({
+    super.key,
+    required this.controller,
+    required this.label,
+    required this.query,
+    required this.onChanged,
+    required this.onClear,
+    required this.addLabel,
+    required this.addOpen,
+    required this.onToggleAdd,
+    required this.searchKey,
+    required this.addToggleKey,
+    this.trailing,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final narrow = MediaQuery.sizeOf(context).width < 600;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: SizedBox(
+              height: kVrFieldHeight,
+              child: TextField(
+                key: searchKey,
+                controller: controller,
+                onChanged: onChanged,
+                style: kVrFieldText,
+                inputFormatters: [UpperCaseTextFormatter()],
+                textCapitalization: TextCapitalization.characters,
+                decoration: vrInputDecoration(
+                  label,
+                  Icons.search,
+                  suffix: query.isEmpty
+                      ? null
+                      : vrIconButton(icon: Icons.clear, tooltip: 'Clear', onPressed: onClear),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          ElevatedButton.icon(
+            key: addToggleKey,
+            onPressed: onToggleAdd,
+            style: vrButtonStyle(),
+            icon: Icon(addOpen ? Icons.expand_less : Icons.add, size: 18),
+            label: Text(narrow ? (addOpen ? 'Close' : 'Add') : (addOpen ? 'Close' : addLabel)),
+          ),
+          if (trailing != null) ...[const SizedBox(width: 4), trailing!],
+        ],
+      ),
+    );
+  }
+}
+
+// One compact list row (~44dp): icon, number, one-line details, actions.
+class VrListRow extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String details;
+  final Widget? badge;
+  final List<Widget> actions;
+  final VoidCallback? onTap;
+  const VrListRow({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.details,
+    this.badge,
+    this.actions = const [],
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 44),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Row(
+            children: [
+              Icon(icon, size: 18, color: Colors.deepOrange),
+              const SizedBox(width: 8),
+              Text(title, style: kVrRowTitle),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  details,
+                  style: kVrRowDetail,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              ?badge,
+              ...actions,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class VrCountLine extends StatelessWidget {
+  final String text;
+  const VrCountLine(this.text, {super.key});
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+        child: Align(alignment: Alignment.centerLeft, child: Text(text, style: kVrCaption)),
+      );
+}
+
+// Bordered (1px, radius 8, no elevation) box around the collapsible Add form.
+class VrFormBox extends StatelessWidget {
+  final Widget child;
+  const VrFormBox({super.key, required this.child});
+  @override
+  Widget build(BuildContext context) => Container(
+        margin: const EdgeInsets.fromLTRB(8, 0, 8, 4),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: AppColors.card,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: AppColors.border, width: 1),
+        ),
+        child: child,
+      );
+}
+
 class TruckManagementScreen extends StatefulWidget {
   // Test seam only — every production call site omits it.
   final FirebaseFirestore? firestoreOverride;
-  const TruckManagementScreen({super.key, this.firestoreOverride});
+  // true only inside Vehicle Registration's Truck Registration tab: compact
+  // layout (search + list on top, Add form collapsible). The standalone
+  // Manage Trucks screen keeps the original layout (false).
+  final bool compact;
+  const TruckManagementScreen({super.key, this.firestoreOverride, this.compact = false});
 
   @override
   State<TruckManagementScreen> createState() => _TruckManagementScreenState();
@@ -73873,7 +75210,7 @@ class _TruckManagementScreenState extends State<TruckManagementScreen> {
   // Company (true) / Private (false) — must be chosen explicitly; null =
   // nothing chosen yet, and the truck is not saved until it is.
   bool? _isCompanyTruck;
-  FirebaseFirestore get _db => widget.firestoreOverride ?? _db;
+  FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
 
   Future<void> _addTruck() async {
     final enteredTruckNumber = _truckNumberController.text.trim();
@@ -73952,8 +75289,287 @@ class _TruckManagementScreenState extends State<TruckManagementScreen> {
     await _db.collection('trucks').doc(docId).delete();
   }
 
+  // ---- compact (Vehicle Registration) layout ----
+  bool _addOpen = false;
+
+  Widget _compactDriverField() => StreamBuilder<QuerySnapshot>(
+        stream: assignableTruckDriversStream(db: widget.firestoreOverride),
+        builder: (context, snapshot) {
+          if (!snapshot.hasData) {
+            return const SizedBox(
+              height: kVrFieldHeight,
+              child: Center(
+                child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+              ),
+            );
+          }
+          final drivers = assignableTruckDrivers(snapshot.data!.docs);
+          return DropdownButtonFormField<String>(
+            initialValue: _selectedDriverUid,
+            isDense: true,
+            isExpanded: true,
+            style: kVrFieldText.copyWith(color: AppColors.textPrimary),
+            iconSize: 18,
+            decoration: vrInputDecoration('Assign Driver (optional)', Icons.person),
+            items: drivers.map((doc) {
+              final data = doc.data() as Map<String, dynamic>;
+              return DropdownMenuItem<String>(
+                value: doc.id,
+                child: Text(data['name'] ?? '', overflow: TextOverflow.ellipsis),
+              );
+            }).toList(),
+            onChanged: (val) {
+              final selected = drivers.firstWhere((d) => d.id == val);
+              final data = selected.data() as Map<String, dynamic>;
+              setState(() {
+                _selectedDriverUid = val;
+                _selectedDriverName = data['name'];
+              });
+            },
+          );
+        },
+      );
+
+  Widget _compactAddForm() {
+    Widget field(TextEditingController c, String label, IconData icon,
+            {String? hint, bool upper = false, bool number = false}) =>
+        SizedBox(
+          height: kVrFieldHeight,
+          child: TextField(
+            controller: c,
+            style: kVrFieldText,
+            textCapitalization: upper ? TextCapitalization.characters : TextCapitalization.none,
+            inputFormatters: upper ? [UpperCaseTextFormatter()] : null,
+            keyboardType: number ? const TextInputType.numberWithOptions(decimal: true) : null,
+            decoration: vrInputDecoration(label, icon, hint: hint),
+          ),
+        );
+    final truckNumber = field(_truckNumberController, 'Truck Number / Plate', Icons.local_shipping,
+        upper: true);
+    final gps = field(_gpsDeviceIdController, 'GPS Device ID (optional)', Icons.gps_fixed,
+        hint: 'Traccar Device Identifier, e.g. 9210188280');
+    final cube = field(_cubeCapacityController, 'Cube Capacity (optional)', Icons.square_foot,
+        number: true);
+    // Local theme for the shared TruckOwnershipChoice only: 40dp, 13px text.
+    final ownership = Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 8,
+      runSpacing: 4,
+      children: [
+        const Text('Ownership *', style: kVrCaption),
+        Theme(
+          data: Theme.of(context).copyWith(
+            materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            visualDensity: VisualDensity.standard,
+            segmentedButtonTheme: const SegmentedButtonThemeData(
+              style: ButtonStyle(
+                textStyle: WidgetStatePropertyAll(TextStyle(fontSize: 13)),
+              ),
+            ),
+          ),
+          child: TruckOwnershipChoice(
+            keyPrefix: 'add-truck-ownership',
+            value: _isCompanyTruck,
+            onChanged: (v) => setState(() => _isCompanyTruck = v),
+          ),
+        ),
+      ],
+    );
+    final addButton = ElevatedButton.icon(
+      key: const ValueKey('vr-add-truck-submit'),
+      onPressed: _addTruck,
+      style: vrButtonStyle(),
+      icon: const Icon(Icons.add, size: 18),
+      label: const Text('ADD TRUCK'),
+    );
+    const gap = SizedBox(width: 8, height: 8);
+    return VrFormBox(
+      child: LayoutBuilder(builder: (context, c) {
+        if (c.maxWidth >= 700) {
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(children: [
+                Expanded(flex: 3, child: truckNumber),
+                gap,
+                Expanded(flex: 3, child: _compactDriverField()),
+                gap,
+                Expanded(flex: 3, child: gps),
+                gap,
+                Expanded(flex: 2, child: cube),
+              ]),
+              gap,
+              Row(children: [Expanded(child: ownership), addButton]),
+            ],
+          );
+        }
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            truckNumber,
+            gap,
+            Row(children: [
+              Expanded(flex: 3, child: _compactDriverField()),
+              gap,
+              Expanded(flex: 2, child: cube),
+            ]),
+            gap,
+            gps,
+            gap,
+            ownership,
+            gap,
+            addButton,
+          ],
+        );
+      }),
+    );
+  }
+
+  Widget _compactBuild(BuildContext context) {
+    final narrow = MediaQuery.sizeOf(context).width < 600;
+    void openOwnership() => pushWebAware(
+          context,
+          TruckOwnershipScreen(firestoreOverride: widget.firestoreOverride),
+        );
+    return Scaffold(
+      body: Column(
+        children: [
+          VrSearchToolbar(
+            controller: _searchController,
+            label: 'Search by Truck Number',
+            query: _searchQuery,
+            onChanged: (val) => setState(() => _searchQuery = val),
+            onClear: () {
+              _searchController.clear();
+              setState(() => _searchQuery = '');
+            },
+            addLabel: 'Add truck',
+            addOpen: _addOpen,
+            onToggleAdd: () => setState(() => _addOpen = !_addOpen),
+            searchKey: const ValueKey('vr-truck-search'),
+            addToggleKey: const ValueKey('vr-add-truck-toggle'),
+            trailing: narrow
+                ? vrIconButton(
+                    key: const ValueKey('manage-trucks-ownership-link'),
+                    icon: Icons.fact_check_outlined,
+                    tooltip: 'Truck Ownership',
+                    onPressed: openOwnership,
+                  )
+                : TextButton.icon(
+                    key: const ValueKey('manage-trucks-ownership-link'),
+                    onPressed: openOwnership,
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(40, kVrFieldHeight),
+                      visualDensity: VisualDensity.standard,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      textStyle: const TextStyle(fontSize: 13),
+                    ),
+                    icon: const Icon(Icons.fact_check_outlined, size: 18),
+                    label: const Text('Truck Ownership'),
+                  ),
+          ),
+          AnimatedSize(
+            duration: const Duration(milliseconds: 150),
+            alignment: Alignment.topCenter,
+            child: _addOpen ? _compactAddForm() : const SizedBox(width: double.infinity),
+          ),
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>(
+              stream: _db.collection('trucks').orderBy('createdAt', descending: true).snapshots(),
+              builder: (context, snapshot) {
+                if (snapshot.connectionState == ConnectionState.waiting) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
+                  return const Center(child: Text('No trucks added yet.', style: kVrRowDetail));
+                }
+                final all = snapshot.data!.docs;
+                final query = _searchQuery.trim().toLowerCase();
+                final trucks = query.isEmpty
+                    ? all
+                    : all.where((doc) {
+                        final data = doc.data() as Map<String, dynamic>;
+                        return (data['truckNumber'] ?? '').toString().toLowerCase().contains(query);
+                      }).toList();
+                return Column(
+                  children: [
+                    VrCountLine(query.isEmpty
+                        ? '${all.length} trucks'
+                        : '${trucks.length} of ${all.length} trucks match \'$_searchQuery\''),
+                    Expanded(
+                      child: trucks.isEmpty
+                          ? Center(
+                              child: Text("No trucks found matching '$_searchQuery'",
+                                  style: kVrRowDetail),
+                            )
+                          : ListView.separated(
+                              key: const ValueKey('vr-truck-list'),
+                              padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+                              itemCount: trucks.length,
+                              separatorBuilder: (_, _) =>
+                                  const Divider(height: 1, thickness: 1, color: AppColors.border),
+                              itemBuilder: (context, index) {
+                                final data = trucks[index].data() as Map<String, dynamic>;
+                                final docId = trucks[index].id;
+                                final truckNumber = (data['truckNumber'] ?? '').toString();
+                                final cube = vrNumberText(data['cubeCapacity']);
+                                final details = [
+                                  data['assignedDriverName'] != null
+                                      ? 'Driver: ${data['assignedDriverName']}'
+                                      : 'No driver assigned',
+                                  truckOwnershipLabel(truckOwnership(data)),
+                                  if (cube.isNotEmpty) 'Cube $cube',
+                                ].join(' · ');
+                                return VrListRow(
+                                  key: ValueKey('vr-truck-row-$docId'),
+                                  icon: Icons.local_shipping,
+                                  title: truckNumber,
+                                  details: details,
+                                  badge: truckDriverNotLinked(data)
+                                      ? Tooltip(
+                                          message: kDriverNotLinkedMessage,
+                                          child: Icon(Icons.link_off,
+                                              key: const ValueKey('vr-driver-not-linked'),
+                                              size: 16,
+                                              color: Colors.orange[800]),
+                                        )
+                                      : null,
+                                  actions: [
+                                    vrIconButton(
+                                      icon: Icons.delete,
+                                      tooltip: 'Delete truck',
+                                      color: Colors.red,
+                                      onPressed: () => confirmDelete(
+                                        context: context,
+                                        title: 'Delete Truck?',
+                                        message:
+                                            'Are you sure you want to delete this truck? This cannot be undone.',
+                                        onConfirm: () => _deleteTruck(docId),
+                                      ),
+                                    ),
+                                  ],
+                                  onTap: () => pushWebAware(
+                                    context,
+                                    TruckProfileScreen(truckId: docId, truckNumber: truckNumber),
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.compact) return _compactBuild(context);
     return Scaffold(
       appBar: AppBar(
         title: const Text('Manage Trucks'),
@@ -74366,110 +75982,108 @@ class _BikeManagementScreenState extends State<BikeManagementScreen> {
     );
   }
 
+  // Compact layout (Vehicle Registration is this screen's only caller):
+  // search + list on top, Add form collapsible. Fields / saving unchanged.
+  bool _addOpen = false;
+
+  Widget _addForm() {
+    Widget field(TextEditingController c, String label, IconData icon,
+            {String? hint, bool upper = false}) =>
+        SizedBox(
+          height: kVrFieldHeight,
+          child: TextField(
+            controller: c,
+            style: kVrFieldText,
+            textCapitalization: upper ? TextCapitalization.characters : TextCapitalization.none,
+            inputFormatters: upper ? [UpperCaseTextFormatter()] : null,
+            decoration: vrInputDecoration(label, icon, hint: hint),
+          ),
+        );
+    final bikeNumber = field(_bikeNumberController, 'Bike Number / Plate', Icons.two_wheeler,
+        upper: true);
+    final driver = field(_driverNameController, 'Driver Name (optional)', Icons.person, upper: true);
+    final gps = field(_gpsDeviceIdController, 'GPS Device ID (optional)', Icons.gps_fixed,
+        hint: 'Traccar Device Identifier, e.g. 9210188280');
+    // Garage module (see GarageScreen's Bikes tab) — only company bikes with
+    // a GPS device are eligible for KM-based service tracking there.
+    final company = InkWell(
+      onTap: () => setState(() => _isCompanyBike = !_isCompanyBike),
+      child: SizedBox(
+        height: kVrFieldHeight,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Checkbox(
+              key: const ValueKey('vr-bike-company'),
+              value: _isCompanyBike,
+              materialTapTargetSize: MaterialTapTargetSize.padded,
+              visualDensity: VisualDensity.compact,
+              onChanged: (val) => setState(() => _isCompanyBike = val ?? false),
+            ),
+            const Text('Is Company Bike?', style: kVrFieldText),
+          ],
+        ),
+      ),
+    );
+    final addButton = ElevatedButton.icon(
+      key: const ValueKey('vr-add-bike-submit'),
+      onPressed: _addBike,
+      style: vrButtonStyle(),
+      icon: const Icon(Icons.add, size: 18),
+      label: const Text('ADD BIKE'),
+    );
+    const gap = SizedBox(width: 8, height: 8);
+    return VrFormBox(
+      child: LayoutBuilder(builder: (context, c) {
+        if (c.maxWidth >= 700) {
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(children: [
+                Expanded(child: bikeNumber),
+                gap,
+                Expanded(child: driver),
+                gap,
+                Expanded(child: gps),
+              ]),
+              gap,
+              Row(children: [company, const Spacer(), addButton]),
+            ],
+          );
+        }
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [bikeNumber, gap, driver, gap, gps, gap, Row(children: [company]), gap, addButton],
+        );
+      }),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       body: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: Column(
-              children: [
-                TextField(
-                  controller: _bikeNumberController,
-                  textCapitalization: TextCapitalization.characters,
-                  inputFormatters: [UpperCaseTextFormatter()],
-                  decoration: InputDecoration(
-                    labelText: 'Bike Number / Plate',
-                    prefixIcon: const Icon(Icons.two_wheeler),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _driverNameController,
-                  inputFormatters: [UpperCaseTextFormatter()],
-                  textCapitalization: TextCapitalization.characters,
-                  decoration: InputDecoration(
-                    labelText: 'Driver Name (optional)',
-                    prefixIcon: const Icon(Icons.person),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _gpsDeviceIdController,
-                  decoration: InputDecoration(
-                    labelText: 'GPS Device ID (optional)',
-                    hintText: 'Traccar Device Identifier, e.g. 9210188280',
-                    prefixIcon: const Icon(Icons.gps_fixed),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-                ),
-                // Garage module (see GarageScreen's Bikes tab) — only
-                // company bikes with a GPS device are eligible for KM-based
-                // service tracking there.
-                CheckboxListTile(
-                  title: const Text('Is Company Bike?'),
-                  value: _isCompanyBike,
-                  contentPadding: EdgeInsets.zero,
-                  controlAffinity: ListTileControlAffinity.leading,
-                  onChanged: (val) =>
-                      setState(() => _isCompanyBike = val ?? false),
-                ),
-                const SizedBox(height: 16),
-                SizedBox(
-                  width: double.infinity,
-                  height: 48,
-                  child: ElevatedButton.icon(
-                    onPressed: _addBike,
-                    icon: const Icon(Icons.add, color: Colors.white),
-                    label: const Text(
-                      'ADD BIKE',
-                      style: TextStyle(color: Colors.white),
-                    ),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.deepOrange[800],
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
+          VrSearchToolbar(
+            controller: _searchController,
+            label: 'Search by Bike Number',
+            query: _searchQuery,
+            onChanged: (val) => setState(() => _searchQuery = val),
+            onClear: () {
+              _searchController.clear();
+              setState(() => _searchQuery = '');
+            },
+            addLabel: 'Add bike',
+            addOpen: _addOpen,
+            onToggleAdd: () => setState(() => _addOpen = !_addOpen),
+            searchKey: const ValueKey('vr-bike-search'),
+            addToggleKey: const ValueKey('vr-add-bike-toggle'),
           ),
-          const Divider(),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-            child: TextField(
-              controller: _searchController,
-              onChanged: (val) => setState(() => _searchQuery = val),
-              inputFormatters: [UpperCaseTextFormatter()],
-              textCapitalization: TextCapitalization.characters,
-              decoration: InputDecoration(
-                labelText: 'Search by Bike Number',
-                prefixIcon: const Icon(Icons.search),
-                suffixIcon: _searchQuery.isEmpty
-                    ? null
-                    : IconButton(
-                        icon: const Icon(Icons.clear),
-                        onPressed: () {
-                          _searchController.clear();
-                          setState(() => _searchQuery = '');
-                        },
-                      ),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-            ),
+          AnimatedSize(
+            duration: const Duration(milliseconds: 150),
+            alignment: Alignment.topCenter,
+            child: _addOpen ? _addForm() : const SizedBox(width: double.infinity),
           ),
           Expanded(
             child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
@@ -74482,103 +76096,90 @@ class _BikeManagementScreenState extends State<BikeManagementScreen> {
                   return const Center(child: CircularProgressIndicator());
                 }
                 if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
-                  return const Center(child: Text('No bikes added yet.'));
+                  return const Center(child: Text('No bikes added yet.', style: kVrRowDetail));
                 }
-
+                final all = snapshot.data!.docs;
                 final query = _searchQuery.trim().toLowerCase();
                 final bikes = query.isEmpty
-                    ? snapshot.data!.docs
-                    : snapshot.data!.docs.where((doc) {
+                    ? all
+                    : all.where((doc) {
                         final bikeNumber = (doc.data()['bikeNumber'] ?? '')
                             .toString()
                             .toLowerCase();
                         return bikeNumber.contains(query);
                       }).toList();
-
-                if (bikes.isEmpty) {
-                  return Center(
-                    child: Text("No bikes found matching '$_searchQuery'"),
-                  );
-                }
-
-                return ListView.builder(
-                  padding: const EdgeInsets.all(12),
-                  itemCount: bikes.length,
-                  itemBuilder: (context, index) {
-                    final data = bikes[index].data();
-                    final docId = bikes[index].id;
-                    final bikeNumber = (data['bikeNumber'] ?? '').toString();
-                    final gpsDeviceId = data['gpsDeviceId'] as String?;
-
-                    return _WebStaggeredFadeIn(
-                      index: index,
-                      child: _WebHoverCard(
-                        child: Card(
-                          margin: const EdgeInsets.only(bottom: 10),
-                          child: ListTile(
-                            isThreeLine: true,
-                            leading: CircleAvatar(
-                              backgroundColor: Colors.deepOrange.withOpacity(
-                                0.15,
-                              ),
-                              child: const Icon(
-                                Icons.two_wheeler,
-                                color: Colors.deepOrange,
-                              ),
-                            ),
-                            title: Text(bikeNumber),
-                            subtitle: Text(
-                              '${data['driverName'] != null ? 'Driver: ${data['driverName']}' : 'No driver assigned'}\n'
-                              'GPS Device: ${gpsDeviceId ?? 'Not assigned'}',
-                            ),
-                            trailing: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                IconButton(
-                                  icon: Icon(
-                                    gpsDeviceId == null
-                                        ? Icons.add_location_alt
-                                        : Icons.gps_fixed,
-                                  ),
-                                  tooltip: gpsDeviceId == null
-                                      ? 'Set GPS Device'
-                                      : 'Change GPS Device',
-                                  onPressed: () => _showSetGpsDeviceDialog(
-                                    docId,
-                                    gpsDeviceId,
-                                  ),
-                                ),
-                                IconButton(
-                                  icon: const Icon(Icons.history),
-                                  tooltip: 'View History',
-                                  onPressed: () =>
-                                      showGarageServiceHistoryDialog(
+                return Column(
+                  children: [
+                    VrCountLine(query.isEmpty
+                        ? '${all.length} bikes'
+                        : '${bikes.length} of ${all.length} bikes match \'$_searchQuery\''),
+                    Expanded(
+                      child: bikes.isEmpty
+                          ? Center(
+                              child: Text("No bikes found matching '$_searchQuery'",
+                                  style: kVrRowDetail),
+                            )
+                          : ListView.separated(
+                              key: const ValueKey('vr-bike-list'),
+                              padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+                              itemCount: bikes.length,
+                              separatorBuilder: (_, _) =>
+                                  const Divider(height: 1, thickness: 1, color: AppColors.border),
+                              itemBuilder: (context, index) {
+                                final data = bikes[index].data();
+                                final docId = bikes[index].id;
+                                final bikeNumber = (data['bikeNumber'] ?? '').toString();
+                                final gpsDeviceId = data['gpsDeviceId'] as String?;
+                                final details = [
+                                  data['driverName'] != null
+                                      ? 'Driver: ${data['driverName']}'
+                                      : 'No driver assigned',
+                                  'GPS Device: ${gpsDeviceId ?? 'Not assigned'}',
+                                ].join(' · ');
+                                return VrListRow(
+                                  key: ValueKey('vr-bike-row-$docId'),
+                                  icon: Icons.two_wheeler,
+                                  title: bikeNumber,
+                                  details: details,
+                                  actions: [
+                                    vrIconButton(
+                                      icon: gpsDeviceId == null
+                                          ? Icons.add_location_alt
+                                          : Icons.gps_fixed,
+                                      tooltip: gpsDeviceId == null
+                                          ? 'Set GPS Device'
+                                          : 'Change GPS Device',
+                                      onPressed: () =>
+                                          _showSetGpsDeviceDialog(docId, gpsDeviceId),
+                                    ),
+                                    vrIconButton(
+                                      icon: Icons.history,
+                                      tooltip: 'View History',
+                                      onPressed: () => showGarageServiceHistoryDialog(
                                         context: context,
                                         collectionName: kBikesCollection,
                                         vehicleId: docId,
                                         vehicleNumber: bikeNumber,
                                       ),
-                                ),
-                                IconButton(
-                                  icon: const Icon(
-                                    Icons.delete,
-                                    color: Colors.red,
-                                  ),
-                                  onPressed: () => confirmDelete(
-                                    context: context,
-                                    title: 'Delete Bike?',
-                                    message:
-                                        'Are you sure you want to delete this bike? This cannot be undone.',
-                                    onConfirm: () => _deleteBike(docId),
-                                  ),
-                                ),
-                              ],
+                                    ),
+                                    vrIconButton(
+                                      icon: Icons.delete,
+                                      tooltip: 'Delete bike',
+                                      color: Colors.red,
+                                      onPressed: () => confirmDelete(
+                                        context: context,
+                                        title: 'Delete Bike?',
+                                        message:
+                                            'Are you sure you want to delete this bike? This cannot be undone.',
+                                        onConfirm: () => _deleteBike(docId),
+                                      ),
+                                    ),
+                                  ],
+                                );
+                              },
                             ),
-                          ),
-                        ),
-                      ),
-                    );
-                  },
+                    ),
+                  ],
                 );
               },
             ),
