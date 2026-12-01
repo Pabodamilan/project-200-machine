@@ -332,6 +332,9 @@ class _AuthGateState extends State<AuthGate> {
               _garageNotificationChecked = true;
               unawaited(GarageNotificationService.checkAndNotifyIfNeeded());
             }
+            // Self-healing unloading feed (admin / owner / supervisor only;
+            // throttled, idempotent — see UnloadingFeedAutoSync).
+            UnloadingFeedAutoSync.start(uid: user.uid, role: role.toString());
 
             // Garage/Warehouse Access override (see AddUserScreen/
             // ManageUsersScreen's Garage Access/Warehouse Access checkboxes/
@@ -1335,6 +1338,7 @@ class _LoginScreenState extends State<LoginScreen> {
       final name = userDoc.data()?['name'] ?? '';
 
       if (!mounted) return;
+      UnloadingFeedAutoSync.start(uid: userDoc.id, role: role.toString());
 
       if (role != 'admin' &&
           role != 'owner' &&
@@ -2055,6 +2059,24 @@ class AdminDashboard extends StatelessWidget {
               },
             ),
           ),
+          const UnloadingFeedHealthBadge(),
+          const SizedBox(height: 12),
+          _WebStaggeredFadeIn(
+            index: 19,
+            child: _buildMenuCard(
+              context,
+              icon: Icons.fact_check,
+              title: 'Unloading Received',
+              subtitle: 'Loads received at unloading sites',
+              color: Colors.teal,
+              onTap: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const UnloadingReceivedScreen()),
+                );
+              },
+            ),
+          ),
         ],
       ),
     );
@@ -2236,6 +2258,14 @@ class AdminDashboard extends StatelessWidget {
             onTap: () => Navigator.push(
               context,
               FadeSlideRoute(page: const RebuildUnloadingFeedScreen()),
+            ),
+          ),
+          WebSidebarItem(
+            icon: Icons.fact_check,
+            label: 'Unloading Received',
+            onTap: () => Navigator.push(
+              context,
+              FadeSlideRoute(page: const UnloadingReceivedScreen()),
             ),
           ),
         ],
@@ -5574,6 +5604,20 @@ class _OwnerDashboardState extends State<OwnerDashboard> {
             );
           },
         ),
+        const UnloadingFeedHealthBadge(),
+        const SizedBox(height: 12),
+        _appCardTile(
+          index: 9,
+          icon: Icons.fact_check,
+          title: 'Unloading Received',
+          subtitle: 'Loads received at unloading sites',
+          onTap: () {
+            Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const UnloadingReceivedScreen()),
+            );
+          },
+        ),
       ],
     );
   }
@@ -6117,6 +6161,14 @@ class _OwnerDashboardState extends State<OwnerDashboard> {
                 FadeSlideRoute(page: const RebuildUnloadingFeedScreen()),
               ),
             ),
+            WebSidebarItem(
+              icon: Icons.fact_check,
+              label: 'Unloading Received',
+              onTap: () => Navigator.push(
+                context,
+                FadeSlideRoute(page: const UnloadingReceivedScreen()),
+              ),
+            ),
           ],
           child: bodyContent,
         ),
@@ -6252,6 +6304,14 @@ class _OwnerDashboardState extends State<OwnerDashboard> {
                   onTap: () => Navigator.push(
                     context,
                     FadeSlideRoute(page: const RebuildUnloadingFeedScreen()),
+                  ),
+                ),
+                WebSidebarItem(
+                  icon: Icons.fact_check,
+                  label: 'Unloading Received',
+                  onTap: () => Navigator.push(
+                    context,
+                    FadeSlideRoute(page: const UnloadingReceivedScreen()),
                   ),
                 ),
               ],
@@ -78687,35 +78747,45 @@ final ValueNotifier<List<String>> unloadingFeedSyncFailures = ValueNotifier(cons
 Future<void> commitWithUnloadingFeed(WriteBatch batch, {FirebaseFirestore? db}) async {
   final pending = _pendingUnloadingFeedOps[batch];
   _pendingUnloadingFeedOps[batch] = null;
-  await batch.commit();
-  if (pending == null || pending.isEmpty) return;
+  if (pending == null || pending.isEmpty) {
+    await batch.commit();
+    return;
+  }
   final firestore = db ?? FirebaseFirestore.instance;
-  try {
-    final feedBatch = firestore.batch();
-    for (final p in pending) {
-      final data = p.op.data;
-      if (data == null) {
-        feedBatch.delete(p.op.ref(firestore));
-      } else {
-        feedBatch.set(p.op.ref(firestore), data, SetOptions(merge: true));
-      }
+  final feedBatch = firestore.batch();
+  for (final p in pending) {
+    final data = p.op.data;
+    if (data == null) {
+      feedBatch.delete(p.op.ref(firestore));
+    } else {
+      feedBatch.set(p.op.ref(firestore), data, SetOptions(merge: true));
     }
-    await feedBatch.commit();
-  } catch (e) {
-    final code = e is FirebaseException ? e.code : e.toString();
-    final ids = pending.map((p) => 'unloading_feed/${p.op.siteId}/loads/${p.op.recordId}').toSet();
-    final msg = '[unloading_feed] mirror write FAILED ($code): ${ids.join(', ')}';
-    debugPrint(msg);
-    unloadingFeedSyncFailures.value = [msg, ...unloadingFeedSyncFailures.value.take(19)];
-    for (final source in pending.map((p) => p.source).whereType<DocumentReference>().toSet()) {
-      try {
-        await source.update({
-          'unloadingFeedSyncError': code,
-          'unloadingFeedSyncErrorAt': FieldValue.serverTimestamp(),
-        });
-      } catch (flagError) {
-        debugPrint('[unloading_feed] could not flag ${source.path}: $flagError');
-      }
+  }
+  // Both batches are handed to Firestore together. Previously the feed batch
+  // was only created after the record's commit() returned — which, offline,
+  // waits for the server ack: a supervisor who saved offline and closed the
+  // app kept the record (Firestore's local write queue syncs it later) but
+  // the feed write was never issued, so the load only appeared after an
+  // admin Rebuild. Now both sit in the same local queue and sync together.
+  // (A record rejected by the server can leave its feed doc behind; the
+  // Rebuild tool's "remove orphans" cleans those up.)
+  final feedResult = feedBatch.commit().then<Object?>((_) => null, onError: (Object e) => e);
+  await batch.commit();
+  final e = await feedResult;
+  if (e == null) return;
+  final code = e is FirebaseException ? e.code : e.toString();
+  final ids = pending.map((p) => 'unloading_feed/${p.op.siteId}/loads/${p.op.recordId}').toSet();
+  final msg = '[unloading_feed] mirror write FAILED ($code): ${ids.join(', ')}';
+  debugPrint(msg);
+  unloadingFeedSyncFailures.value = [msg, ...unloadingFeedSyncFailures.value.take(19)];
+  for (final source in pending.map((p) => p.source).whereType<DocumentReference>().toSet()) {
+    try {
+      await source.update({
+        'unloadingFeedSyncError': code,
+        'unloadingFeedSyncErrorAt': FieldValue.serverTimestamp(),
+      });
+    } catch (flagError) {
+      debugPrint('[unloading_feed] could not flag ${source.path}: $flagError');
     }
   }
 }
@@ -78852,12 +78922,16 @@ class _RebuildUnloadingFeedScreenState
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              const UnloadingFeedAutoSyncCaption(),
+              const UnloadingFeedHealthBadge(),
+              const SizedBox(height: 8),
               const Text(
-                'Backfills unloading_feed from work_records and '
-                'manual_site_reports for the selected date range '
-                '(idempotent — safe to re-run). Also repairs older records '
-                'missing unloadingSiteId where the site can now be '
-                'resolved by name.',
+                'New and edited loads reach the unloading sites automatically '
+                '(and the last 7 days are re-checked every 15 minutes by '
+                'auto sync). Use this only for a deep backfill of older '
+                'dates: it copies work_records and manual_site_reports for '
+                'the selected date range into unloading_feed (idempotent — '
+                'safe to re-run).',
                 style: TextStyle(fontSize: 13, color: Colors.black54),
               ),
               const SizedBox(height: 16),
@@ -79420,6 +79494,8 @@ class _UnloadingFeedCheckScreenState extends State<UnloadingFeedCheckScreen> {
               : ListView(
                   padding: const EdgeInsets.all(12),
                   children: [
+                    const UnloadingFeedAutoSyncCaption(),
+                    const SizedBox(height: 8),
                     StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
                       stream: ReferenceCollectionCache.stream('sites', db: widget.firestoreOverride),
                       builder: (context, snap) {
@@ -79550,6 +79626,868 @@ class _UnloadingFeedCheckScreenState extends State<UnloadingFeedCheckScreen> {
     );
   }
 }
+
+// ---------------- UNLOADING FEED AUTO SYNC (self-healing) ----------------
+// Runs in the app of an admin / owner / supervisor: once after login and
+// then every 15 minutes while the app is open, throttled across restarts
+// (SharedPreferences last-run time). Looks at the last 7 days only:
+//  (i)  loads flagged unloadingFeedSyncError (a feed write that failed) ->
+//       re-written, flag cleared;
+//  (ii) admin / owner only (they can read the feed): loads whose
+//       Unloading Location resolves to a site but whose feed doc is
+//       missing -> copied.
+// Idempotent: merge writes of the planner's fields only, so an existing
+// feed doc's received* marks are never touched; existing docs are not
+// rewritten unless flagged. Reads are bounded: one records query for the
+// window + one feed query per unloading site that has loads in it.
+const Duration kUnloadingFeedAutoSyncInterval = Duration(minutes: 15);
+const String kUnloadingFeedAutoSyncPrefKey = 'unloadingFeedAutoSync.v1';
+
+class UnloadingFeedAutoSyncResult {
+  final DateTime at;
+  final bool fullCheck; // false = flagged-only (supervisor)
+  final int scanned;
+  final int repaired;
+  final int flagsCleared;
+  // Loads in the window still NOT in the feed after this run: Unloading
+  // Location missing / not matching a site, or a write that failed again.
+  final int notInFeed;
+  final List<String> errors;
+  const UnloadingFeedAutoSyncResult({
+    required this.at,
+    required this.fullCheck,
+    required this.scanned,
+    required this.repaired,
+    required this.flagsCleared,
+    required this.notInFeed,
+    this.errors = const [],
+  });
+
+  Map<String, dynamic> toJson() => {
+        'at': at.millisecondsSinceEpoch,
+        'fullCheck': fullCheck,
+        'scanned': scanned,
+        'repaired': repaired,
+        'flagsCleared': flagsCleared,
+        'notInFeed': notInFeed,
+        'errors': errors,
+      };
+
+  static UnloadingFeedAutoSyncResult? fromJson(Object? j) {
+    if (j is! Map) return null;
+    final at = j['at'];
+    if (at is! int) return null;
+    return UnloadingFeedAutoSyncResult(
+      at: DateTime.fromMillisecondsSinceEpoch(at),
+      fullCheck: j['fullCheck'] == true,
+      scanned: (j['scanned'] as num?)?.toInt() ?? 0,
+      repaired: (j['repaired'] as num?)?.toInt() ?? 0,
+      flagsCleared: (j['flagsCleared'] as num?)?.toInt() ?? 0,
+      notInFeed: (j['notInFeed'] as num?)?.toInt() ?? 0,
+      errors: [for (final e in (j['errors'] as List? ?? const [])) e.toString()],
+    );
+  }
+
+  String caption() {
+    final t = '${unloadingFeedDateKey(at)} ${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
+    return 'Auto sync: last run $t, repaired $repaired'
+        '${notInFeed > 0 ? ', $notInFeed not in feed' : ''}'
+        '${errors.isNotEmpty ? ', ${errors.length} error(s)' : ''}';
+  }
+}
+
+final ValueNotifier<UnloadingFeedAutoSyncResult?> unloadingFeedAutoSyncStatus = ValueNotifier(null);
+
+Future<UnloadingFeedAutoSyncResult?> loadLastUnloadingFeedAutoSync() async {
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(kUnloadingFeedAutoSyncPrefKey);
+    if (raw == null) return null;
+    final r = UnloadingFeedAutoSyncResult.fromJson(jsonDecode(raw));
+    if (r != null && unloadingFeedAutoSyncStatus.value == null) unloadingFeedAutoSyncStatus.value = r;
+    return r;
+  } catch (_) {
+    return null;
+  }
+}
+
+Future<UnloadingFeedAutoSyncResult> autoReconcileUnloadingFeed({
+  required FirebaseFirestore db,
+  required bool fullCheck,
+  DateTime? now,
+  int days = 7,
+  int maxFlagged = 100,
+  int maxWrites = 300,
+}) async {
+  final end = now ?? DateTime.now();
+  final start = end.subtract(Duration(days: days - 1));
+  final errors = <String>[];
+  final records = await fetchUnloadingLoadRecords(db: db, start: start, end: end);
+  final sites = await unloadingSitesSnapshot(db: db, forceRefresh: true);
+
+  final resolved = <QueryDocumentSnapshot<Map<String, dynamic>>, String>{};
+  var unresolvedWithLocation = 0;
+  for (final r in records) {
+    final res = resolveLoadUnloadingSite(r.data(), sites);
+    if (res.siteId != null) {
+      resolved[r] = res.siteId!;
+    } else if (normalizeSiteName(r.data()['unloadingSiteName'] as String?).isNotEmpty) {
+      unresolvedWithLocation++;
+    }
+  }
+  final flagged = resolved.keys
+      .where((r) => r.data()['unloadingFeedSyncError'] != null)
+      .take(maxFlagged)
+      .toSet();
+
+  final toWrite = <QueryDocumentSnapshot<Map<String, dynamic>>>{...flagged};
+  if (fullCheck) {
+    final bySite = <String, List<QueryDocumentSnapshot<Map<String, dynamic>>>>{};
+    resolved.forEach((r, site) => bySite.putIfAbsent(site, () => []).add(r));
+    for (final entry in bySite.entries) {
+      try {
+        final feed = await db
+            .collection('unloading_feed')
+            .doc(entry.key)
+            .collection('loads')
+            .where('date', isGreaterThanOrEqualTo: unloadingFeedDateKey(start))
+            .where('date', isLessThanOrEqualTo: unloadingFeedDateKey(end))
+            .get();
+        final have = feed.docs.map((d) => d.id).toSet();
+        toWrite.addAll(entry.value.where((r) => !have.contains(r.id)));
+      } catch (e) {
+        errors.add('read unloading_feed/${entry.key}: ${e is FirebaseException ? e.code : e}');
+      }
+    }
+  }
+
+  var repaired = 0;
+  var flagsCleared = 0;
+  var failedWrites = 0;
+  for (final r in toWrite.take(maxWrites)) {
+    final data = r.data();
+    final siteId = resolved[r]!;
+    try {
+      final plan = await planUnloadingFeedEntry(
+        recordId: r.id,
+        oldSiteId: null,
+        pickedSiteId: siteId,
+        unloadingSiteName: (data['unloadingSiteName'] ?? '').toString().trim().isEmpty
+            ? 'site'
+            : data['unloadingSiteName'] as String,
+        billNumber: (data['billNumber'] ?? '').toString(),
+        lorryNumber: (data['truckNumber'] ?? '').toString(),
+        date: data['date'],
+        time: _loadRecordTime(data),
+        sourceType: _loadRecordSource(data),
+        db: db,
+      );
+      final op = plan.ops.single;
+      await op.ref(db).set(op.data!, SetOptions(merge: true));
+      repaired++;
+    } catch (e) {
+      failedWrites++;
+      errors.add('write ${r.id}: ${e is FirebaseException ? e.code : e}');
+      continue;
+    }
+    // Source record: clear the failure flag / forward-fix the id. Separate
+    // and best effort (a supervisor may not be allowed to update another
+    // supervisor's record — the feed copy above already succeeded).
+    final needsId = (data['unloadingSiteId'] ?? '').toString() != siteId;
+    final hasFlag = data.containsKey('unloadingFeedSyncError');
+    if (needsId || hasFlag) {
+      try {
+        await r.reference.update({
+          if (needsId) 'unloadingSiteId': siteId,
+          if (hasFlag) 'unloadingFeedSyncError': FieldValue.delete(),
+          if (hasFlag) 'unloadingFeedSyncErrorAt': FieldValue.delete(),
+        });
+        if (hasFlag) flagsCleared++;
+      } catch (e) {
+        debugPrint('[unloading_feed] auto sync could not update ${r.reference.path}: $e');
+      }
+    }
+  }
+  final skippedByCap = toWrite.length > maxWrites ? toWrite.length - maxWrites : 0;
+  final result = UnloadingFeedAutoSyncResult(
+    at: end,
+    fullCheck: fullCheck,
+    scanned: records.length,
+    repaired: repaired,
+    flagsCleared: flagsCleared,
+    notInFeed: unresolvedWithLocation + failedWrites + skippedByCap,
+    errors: errors,
+  );
+  debugPrint('[unloading_feed] auto sync: ${result.caption()} (scanned ${result.scanned})');
+  return result;
+}
+
+// Throttled entry point (also what the 15-minute timer calls).
+Future<UnloadingFeedAutoSyncResult?> maybeRunUnloadingFeedAutoSync({
+  required String role,
+  FirebaseFirestore? db,
+  DateTime? now,
+  bool force = false,
+}) async {
+  if (role != 'admin' && role != 'owner' && role != 'supervisor') return null;
+  final t = now ?? DateTime.now();
+  SharedPreferences? prefs;
+  try {
+    prefs = await SharedPreferences.getInstance();
+    final last = UnloadingFeedAutoSyncResult.fromJson(
+      jsonDecode(prefs.getString(kUnloadingFeedAutoSyncPrefKey) ?? 'null'),
+    );
+    if (!force && last != null && t.difference(last.at) < kUnloadingFeedAutoSyncInterval) {
+      unloadingFeedAutoSyncStatus.value ??= last;
+      return null;
+    }
+  } catch (_) {}
+  try {
+    final r = await autoReconcileUnloadingFeed(
+      db: db ?? FirebaseFirestore.instance,
+      fullCheck: role == 'admin' || role == 'owner',
+      now: t,
+    );
+    unloadingFeedAutoSyncStatus.value = r;
+    await prefs?.setString(kUnloadingFeedAutoSyncPrefKey, jsonEncode(r.toJson()));
+    return r;
+  } catch (e) {
+    final r = UnloadingFeedAutoSyncResult(
+      at: t,
+      fullCheck: false,
+      scanned: 0,
+      repaired: 0,
+      flagsCleared: 0,
+      notInFeed: 0,
+      errors: ['${e is FirebaseException ? e.code : e}'],
+    );
+    debugPrint('[unloading_feed] auto sync failed: $e');
+    unloadingFeedAutoSyncStatus.value = r;
+    try {
+      await prefs?.setString(kUnloadingFeedAutoSyncPrefKey, jsonEncode(r.toJson()));
+    } catch (_) {}
+    return r;
+  }
+}
+
+// Started from AuthGate / LoginScreen once the role is known.
+class UnloadingFeedAutoSync {
+  UnloadingFeedAutoSync._();
+  static Timer? _timer;
+  static String? _startedFor;
+
+  static void start({required String uid, required String role}) {
+    if (role != 'admin' && role != 'owner' && role != 'supervisor') return;
+    if (_startedFor == uid && _timer != null) return;
+    _timer?.cancel();
+    _startedFor = uid;
+    unawaited(maybeRunUnloadingFeedAutoSync(role: role));
+    _timer = Timer.periodic(kUnloadingFeedAutoSyncInterval, (_) {
+      if (FirebaseAuth.instance.currentUser?.uid != uid) {
+        stop();
+        return;
+      }
+      unawaited(maybeRunUnloadingFeedAutoSync(role: role));
+    });
+  }
+
+  static void stop() {
+    _timer?.cancel();
+    _timer = null;
+    _startedFor = null;
+  }
+}
+
+// "N loads not in feed" (last auto sync, last 7 days). Hidden while 0 /
+// unknown. Tap -> Unloading Feed Check.
+class UnloadingFeedHealthBadge extends StatefulWidget {
+  const UnloadingFeedHealthBadge({super.key});
+  @override
+  State<UnloadingFeedHealthBadge> createState() => _UnloadingFeedHealthBadgeState();
+}
+
+class _UnloadingFeedHealthBadgeState extends State<UnloadingFeedHealthBadge> {
+  @override
+  void initState() {
+    super.initState();
+    if (unloadingFeedAutoSyncStatus.value == null) unawaited(loadLastUnloadingFeedAutoSync());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<UnloadingFeedAutoSyncResult?>(
+      valueListenable: unloadingFeedAutoSyncStatus,
+      builder: (context, r, _) {
+        if (r == null || (r.notInFeed == 0 && r.errors.isEmpty)) return const SizedBox.shrink();
+        final text = r.notInFeed > 0
+            ? '${r.notInFeed} load${r.notInFeed == 1 ? '' : 's'} not in feed'
+            : 'Feed auto sync: ${r.errors.length} error(s)';
+        return Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: ActionChip(
+            key: const ValueKey('unloading-feed-health-badge'),
+            avatar: Icon(Icons.warning_amber_rounded, size: 18, color: Colors.orange[900]),
+            label: Text(text),
+            backgroundColor: Colors.orange[50],
+            onPressed: () => pushWebAware(context, const UnloadingFeedCheckScreen()),
+          ),
+        );
+      },
+    );
+  }
+}
+
+// Caption for the Rebuild / Feed Check screens.
+class UnloadingFeedAutoSyncCaption extends StatefulWidget {
+  const UnloadingFeedAutoSyncCaption({super.key});
+  @override
+  State<UnloadingFeedAutoSyncCaption> createState() => _UnloadingFeedAutoSyncCaptionState();
+}
+
+class _UnloadingFeedAutoSyncCaptionState extends State<UnloadingFeedAutoSyncCaption> {
+  @override
+  void initState() {
+    super.initState();
+    if (unloadingFeedAutoSyncStatus.value == null) unawaited(loadLastUnloadingFeedAutoSync());
+  }
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<UnloadingFeedAutoSyncResult?>(
+        valueListenable: unloadingFeedAutoSyncStatus,
+        builder: (context, r, _) => Text(
+          r == null ? 'Auto sync: not run yet on this device' : r.caption(),
+          key: const ValueKey('unloading-feed-auto-sync-caption'),
+          style: const TextStyle(fontSize: 12, color: Colors.black54),
+        ),
+      );
+}
+
+// ---------------- UNLOADING RECEIVED (admin / owner, read-only) ----------------
+class UnloadingReceivedRow {
+  final int serial;
+  final String siteId;
+  final String siteName;
+  final String loadId;
+  final String billNumber;
+  final String date;
+  final String lorryNumber;
+  final String loadingSite;
+  final DateTime? loadedAt;
+  final bool received;
+  final DateTime? receivedAt;
+  final String receivedBy;
+  const UnloadingReceivedRow({
+    required this.serial,
+    required this.siteId,
+    required this.siteName,
+    required this.loadId,
+    required this.billNumber,
+    required this.date,
+    required this.lorryNumber,
+    required this.loadingSite,
+    required this.loadedAt,
+    required this.received,
+    required this.receivedAt,
+    required this.receivedBy,
+  });
+
+  Duration? get delay {
+    final a = loadedAt;
+    final b = receivedAt;
+    if (!received || a == null || b == null || b.isBefore(a)) return null;
+    return b.difference(a);
+  }
+
+  UnloadingReceivedRow withSerial(int n) => UnloadingReceivedRow(
+        serial: n,
+        siteId: siteId,
+        siteName: siteName,
+        loadId: loadId,
+        billNumber: billNumber,
+        date: date,
+        lorryNumber: lorryNumber,
+        loadingSite: loadingSite,
+        loadedAt: loadedAt,
+        received: received,
+        receivedAt: receivedAt,
+        receivedBy: receivedBy,
+      );
+}
+
+String formatUnloadingDelay(Duration? d) {
+  if (d == null) return '-';
+  final days = d.inDays;
+  final h = d.inHours % 24;
+  final m = d.inMinutes % 60;
+  if (days > 0) return '${days}d ${h}h';
+  if (d.inHours > 0) return '${d.inHours}h ${m}m';
+  return '${d.inMinutes}m';
+}
+
+String _fmtDateTime(DateTime? d) => d == null
+    ? '-'
+    : '${unloadingFeedDateKey(d)} ${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+
+class UnloadingReceivedLoad {
+  final List<UnloadingReceivedRow> rows;
+  final Map<String, String> siteErrors; // siteId -> error code
+  const UnloadingReceivedLoad(this.rows, this.siteErrors);
+}
+
+// siteIds null = every unloading-capable site. One feed query per site
+// (date range) + one source-records query for loading site / loaded time.
+Future<UnloadingReceivedLoad> loadUnloadingReceivedRows({
+  required FirebaseFirestore db,
+  required DateTime start,
+  required DateTime end,
+  List<String>? siteIds,
+}) async {
+  final sites = await unloadingSitesSnapshot(db: db, forceRefresh: true);
+  final targets = siteIds ??
+      [for (final s in sites) if (s.data['canBeUnloadingSite'] != false) s.id];
+  final nameById = {for (final s in sites) s.id: (s.data['name'] ?? '').toString()};
+  final sourceById = <String, Map<String, dynamic>>{};
+  try {
+    for (final r in await fetchUnloadingLoadRecords(db: db, start: start, end: end)) {
+      sourceById[r.id] = r.data();
+    }
+  } catch (e) {
+    debugPrint('[UnloadingReceived] source records read failed: $e');
+  }
+  DateTime? ts(Object? v) => v is Timestamp ? v.toDate() : null;
+  final rows = <UnloadingReceivedRow>[];
+  final errors = <String, String>{};
+  for (final siteId in targets) {
+    try {
+      final feed = await db
+          .collection('unloading_feed')
+          .doc(siteId)
+          .collection('loads')
+          .where('date', isGreaterThanOrEqualTo: unloadingFeedDateKey(start))
+          .where('date', isLessThanOrEqualTo: unloadingFeedDateKey(end))
+          .get();
+      for (final d in feed.docs) {
+        final f = d.data();
+        final src = sourceById[d.id];
+        rows.add(UnloadingReceivedRow(
+          serial: 0,
+          siteId: siteId,
+          siteName: siteDisplayName(
+            siteId: siteId,
+            loaded: true,
+            siteData: nameById.containsKey(siteId) ? {'name': nameById[siteId]} : null,
+            fallbackName: f['unloadingSiteName'] as String?,
+          ),
+          loadId: d.id,
+          billNumber: (f['billNumber'] ?? '').toString(),
+          date: unloadingFeedDateKey(f['date']),
+          lorryNumber: (f['lorryNumber'] ?? '').toString(),
+          loadingSite: (src?['siteName'] ?? '').toString(),
+          loadedAt: ts(src?['loadStartedAt']) ?? ts(src?['createdAt']) ?? ts(f['time']),
+          received: f['received'] == true,
+          receivedAt: ts(f['receivedAt']),
+          receivedBy: (f['receivedByName'] ?? '').toString(),
+        ));
+      }
+    } catch (e) {
+      errors[siteId] = e is FirebaseException ? e.code : e.toString();
+    }
+  }
+  // Newest first; serial follows this order.
+  rows.sort((a, b) {
+    final c = b.date.compareTo(a.date);
+    if (c != 0) return c;
+    return (b.loadedAt ?? DateTime(0)).compareTo(a.loadedAt ?? DateTime(0));
+  });
+  return UnloadingReceivedLoad(
+    [for (var i = 0; i < rows.length; i++) rows[i].withSerial(i + 1)],
+    errors,
+  );
+}
+
+// status: all | received | not_received. Serials are renumbered 1..N for
+// the filtered list (display order).
+List<UnloadingReceivedRow> filterUnloadingReceived(
+  List<UnloadingReceivedRow> rows, {
+  String status = 'all',
+  String query = '',
+}) {
+  final q = query.trim().toLowerCase();
+  final out = rows.where((r) {
+    if (status == 'received' && !r.received) return false;
+    if (status == 'not_received' && r.received) return false;
+    if (q.isNotEmpty &&
+        !r.billNumber.toLowerCase().contains(q) &&
+        !r.lorryNumber.toLowerCase().contains(q) &&
+        !vehicleMatchKey(r.lorryNumber).contains(vehicleMatchKey(q))) {
+      return false;
+    }
+    return true;
+  }).toList();
+  return [for (var i = 0; i < out.length; i++) out[i].withSerial(i + 1)];
+}
+
+class UnloadingReceivedSummary {
+  final int total;
+  final int received;
+  const UnloadingReceivedSummary(this.total, this.received);
+  int get notReceived => total - received;
+  String get percent => total == 0 ? '0%' : '${(received * 100 / total).round()}%';
+  static UnloadingReceivedSummary of(List<UnloadingReceivedRow> rows) =>
+      UnloadingReceivedSummary(rows.length, rows.where((r) => r.received).length);
+}
+
+List<DataTableColumn<UnloadingReceivedRow>> unloadingReceivedColumns() {
+  DataTableColumn<UnloadingReceivedRow> text(
+    String label,
+    double width,
+    String Function(UnloadingReceivedRow) v, {
+    int Function(UnloadingReceivedRow, UnloadingReceivedRow)? compare,
+    bool isDate = false,
+  }) =>
+      DataTableColumn<UnloadingReceivedRow>(
+        label: label,
+        width: width,
+        cellBuilder: (_, r) => Text(v(r), overflow: TextOverflow.ellipsis),
+        compare: compare ?? (a, b) => v(a).compareTo(v(b)),
+        exportValue: v,
+        isDate: isDate,
+      );
+  return [
+    text('No.', 56, (r) => '${r.serial}', compare: (a, b) => a.serial.compareTo(b.serial)),
+    text('Bill number', 120, (r) => r.billNumber.isEmpty ? '-' : r.billNumber),
+    text('Date', 104, (r) => r.date, isDate: true),
+    text('Loaded time', 120, (r) => _fmtDateTime(r.loadedAt),
+        compare: (a, b) => (a.loadedAt ?? DateTime(0)).compareTo(b.loadedAt ?? DateTime(0))),
+    text('Truck / lorry', 120, (r) => r.lorryNumber.isEmpty ? '-' : r.lorryNumber),
+    text('Loading site', 150, (r) => r.loadingSite.isEmpty ? '-' : r.loadingSite),
+    text('Unloading site', 150, (r) => r.siteName),
+    DataTableColumn<UnloadingReceivedRow>(
+      label: 'Received',
+      width: 104,
+      cellBuilder: (_, r) => r.received
+          ? Row(children: [
+              Icon(Icons.check_circle, size: 16, color: Colors.green[700]),
+              const SizedBox(width: 4),
+              const Text('✓'),
+            ])
+          : Text('pending', style: TextStyle(color: Colors.orange[900])),
+      compare: (a, b) => (a.received ? 1 : 0).compareTo(b.received ? 1 : 0),
+      exportValue: (r) => r.received ? '✓' : 'pending',
+    ),
+    text('Received at', 130, (r) => _fmtDateTime(r.receivedAt),
+        compare: (a, b) => (a.receivedAt ?? DateTime(0)).compareTo(b.receivedAt ?? DateTime(0))),
+    text('Received by', 130, (r) => r.receivedBy.isEmpty ? '-' : r.receivedBy),
+    text('Delay', 90, (r) => formatUnloadingDelay(r.delay),
+        compare: (a, b) => (a.delay ?? Duration.zero).compareTo(b.delay ?? Duration.zero)),
+  ];
+}
+
+class UnloadingReceivedScreen extends StatefulWidget {
+  final FirebaseFirestore? firestoreOverride;
+  final String? currentUidOverride;
+  final DateTime? nowOverride;
+  const UnloadingReceivedScreen({
+    super.key,
+    this.firestoreOverride,
+    this.currentUidOverride,
+    this.nowOverride,
+  });
+
+  @override
+  State<UnloadingReceivedScreen> createState() => _UnloadingReceivedScreenState();
+}
+
+class _UnloadingReceivedScreenState extends State<UnloadingReceivedScreen> {
+  FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
+  final _controller = DataTableController<UnloadingReceivedRow>();
+  final _search = TextEditingController();
+  bool? _allowed;
+  String? _siteId; // null = all sites
+  late DateTimeRange _range;
+  String _status = 'all';
+  bool _loading = false;
+  UnloadingReceivedLoad? _data;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final now = widget.nowOverride ?? DateTime.now();
+    _range = DateTimeRange(start: now.subtract(const Duration(days: 6)), end: now);
+    _init();
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<void> _init() async {
+    final uid = widget.currentUidOverride ?? FirebaseAuth.instance.currentUser?.uid;
+    var ok = false;
+    if (uid != null) {
+      try {
+        final role = (await _db.collection('users').doc(uid).get()).data()?['role'];
+        ok = role == 'admin' || role == 'owner';
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() => _allowed = ok);
+    if (ok) await _reload();
+  }
+
+  Future<void> _reload() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final d = await loadUnloadingReceivedRows(
+        db: _db,
+        start: _range.start,
+        end: _range.end,
+        siteIds: _siteId == null ? null : [_siteId!],
+      );
+      if (mounted) setState(() => _data = d);
+    } catch (e) {
+      if (mounted) setState(() => _error = e is FirebaseException ? e.code : '$e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  String _siteLabel(List<({String id, Map<String, dynamic> data})> sites) {
+    if (_siteId == null) return 'All sites';
+    final s = sites.where((s) => s.id == _siteId).firstOrNull;
+    return siteDisplayName(siteId: _siteId!, loaded: true, siteData: s?.data);
+  }
+
+  void _showDetails(UnloadingReceivedRow r) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Bill ${r.billNumber.isEmpty ? '-' : r.billNumber}'),
+        content: Column(
+          key: const ValueKey('unloading-received-detail'),
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Date: ${r.date}'),
+            Text('Truck / lorry: ${r.lorryNumber.isEmpty ? '-' : r.lorryNumber}'),
+            Text('Loading site: ${r.loadingSite.isEmpty ? '-' : r.loadingSite}'),
+            Text('Unloading site: ${r.siteName}'),
+            Text('Loaded: ${_fmtDateTime(r.loadedAt)}'),
+            Text(r.received
+                ? 'Received: ${_fmtDateTime(r.receivedAt)} by ${r.receivedBy.isEmpty ? '-' : r.receivedBy}'
+                : 'Received: pending'),
+            Text('Delay: ${formatUnloadingDelay(r.delay)}'),
+          ],
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close'))],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final all = _data?.rows ?? const <UnloadingReceivedRow>[];
+    final byStatusOnly = filterUnloadingReceived(all, query: _search.text);
+    final rows = filterUnloadingReceived(all, status: _status, query: _search.text);
+    final summary = UnloadingReceivedSummary.of(byStatusOnly);
+    final dateText = '${unloadingFeedDateKey(_range.start)} - ${unloadingFeedDateKey(_range.end)}';
+    return Scaffold(
+      appBar: AppBar(title: const Text('Unloading Received')),
+      body: _allowed == null
+          ? const Center(child: CircularProgressIndicator())
+          : _allowed == false
+              ? const Center(
+                  child: Text('Admin / owner only.', key: ValueKey('unloading-received-no-access')),
+                )
+              : FutureBuilder<List<({String id, Map<String, dynamic> data})>>(
+                  future: unloadingSitesSnapshot(db: _db),
+                  builder: (context, sitesSnap) {
+                    final sites = (sitesSnap.data ?? const [])
+                        .where((s) => s.data['canBeUnloadingSite'] != false)
+                        .toList()
+                      ..sort((a, b) => (a.data['name'] ?? '')
+                          .toString()
+                          .toLowerCase()
+                          .compareTo((b.data['name'] ?? '').toString().toLowerCase()));
+                    return Column(
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              SizedBox(
+                                width: 220,
+                                child: DropdownButtonFormField<String?>(
+                                  key: const ValueKey('unloading-received-site'),
+                                  initialValue: _siteId,
+                                  isExpanded: true,
+                                  decoration: const InputDecoration(labelText: 'Unloading site', isDense: true),
+                                  items: [
+                                    const DropdownMenuItem<String?>(value: null, child: Text('All sites')),
+                                    for (final s in sites)
+                                      DropdownMenuItem<String?>(
+                                        value: s.id,
+                                        child: Text(
+                                          siteDisplayName(siteId: s.id, loaded: true, siteData: s.data),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                  ],
+                                  onChanged: (v) {
+                                    setState(() => _siteId = v);
+                                    _reload();
+                                  },
+                                ),
+                              ),
+                              OutlinedButton.icon(
+                                key: const ValueKey('unloading-received-dates'),
+                                onPressed: () async {
+                                  final picked = await showDateRangePicker(
+                                    context: context,
+                                    firstDate: DateTime(2020),
+                                    lastDate: DateTime.now().add(const Duration(days: 1)),
+                                    initialDateRange: _range,
+                                  );
+                                  if (picked != null) {
+                                    setState(() => _range = picked);
+                                    _reload();
+                                  }
+                                },
+                                icon: const Icon(Icons.date_range, size: 18),
+                                label: Text(dateText),
+                              ),
+                              if (_loading)
+                                const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                ),
+                            ],
+                          ),
+                        ),
+                        if (_error != null)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+                            child: Text('Could not load: $_error', style: TextStyle(color: Colors.red[700])),
+                          ),
+                        for (final e in (_data?.siteErrors ?? const <String, String>{}).entries)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+                            child: Text(
+                              'Site ${siteDisplayName(siteId: e.key, loaded: true, siteData: sites.where((s) => s.id == e.key).firstOrNull?.data)}: ${e.value}',
+                              key: ValueKey('unloading-received-site-error-${e.key}'),
+                              style: TextStyle(color: Colors.red[700], fontSize: 12),
+                            ),
+                          ),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              _summaryCard('total', 'Total loads', '${summary.total}'),
+                              _summaryCard('received', 'Received', '${summary.received}'),
+                              _summaryCard('not-received', 'Not received', '${summary.notReceived}'),
+                              _summaryCard('percent', 'Received %', summary.percent),
+                            ],
+                          ),
+                        ),
+                        DataTableToolbar(
+                          searchController: _search,
+                          searchHint: 'Search bill / truck number',
+                          upperCaseSearch: true,
+                          onSearchChanged: (_) => setState(() {}),
+                          filters: [
+                            DataTableFilterOption(value: 'all', label: 'All', count: byStatusOnly.length),
+                            DataTableFilterOption(
+                                value: 'received', label: 'Received', count: summary.received),
+                            DataTableFilterOption(
+                                value: 'not_received', label: 'Not received', count: summary.notReceived),
+                          ],
+                          selectedFilter: _status,
+                          onFilterChanged: (v) => setState(() => _status = v),
+                          onExport: (format) => exportDataTable<UnloadingReceivedRow>(
+                            context,
+                            format: format,
+                            controller: _controller,
+                            title: 'Unloading Received',
+                            db: widget.firestoreOverride,
+                            uid: widget.currentUidOverride,
+                            extraHeaderLines: [
+                              'Unloading site: ${_siteLabel(sitesSnap.data ?? const [])}',
+                              'Loads: $dateText',
+                            ],
+                            filters: unloadingReceivedExportFilters(
+                              site: _siteLabel(sitesSnap.data ?? const []),
+                              dateRange: dateText,
+                              status: _status,
+                              search: _search.text,
+                            ),
+                          ),
+                        ),
+                        Expanded(
+                          child: DataTableView<UnloadingReceivedRow>(
+                            key: const ValueKey('unloading-received-table'),
+                            columns: unloadingReceivedColumns(),
+                            rows: rows,
+                            controller: _controller,
+                            pageSize: 25,
+                            pinnedColumns: 1,
+                            rowKey: (r) => '${r.siteId}/${r.loadId}',
+                            resetPageKey: '$_status|${_search.text}|$_siteId|$dateText',
+                            onRowTap: _showDetails,
+                            emptyState: Center(
+                              child: Text(_loading ? 'Loading...' : 'No loads for these filters.'),
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+    );
+  }
+
+  Widget _summaryCard(String key, String label, String value) => Container(
+        key: ValueKey('unloading-received-summary-$key'),
+        width: 150,
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: AppColors.card,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: AppColors.border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label, style: const TextStyle(fontSize: 12, color: AppColors.textSecondary)),
+            Text(value, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+          ],
+        ),
+      );
+}
+
+List<String> unloadingReceivedExportFilters({
+  required String site,
+  required String dateRange,
+  required String status,
+  required String search,
+}) =>
+    [
+      'Site: $site',
+      'Dates: $dateRange',
+      'Status: ${switch (status) { 'received' => 'Received', 'not_received' => 'Not received', _ => 'All' }}',
+      if (search.trim().isNotEmpty) 'Search: ${search.trim()}',
+    ];
 
 // ---------------- WEBSITE CONTENT MANAGEMENT SCREEN (web-only content, Admin) ----------------
 class WebsiteContentManagementScreen extends StatefulWidget {
