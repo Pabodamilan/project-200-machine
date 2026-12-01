@@ -45,6 +45,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'app_theme.dart';
 import 'widgets/truck_parts_map.dart';
 import 'widgets/data_table_view.dart';
+import 'site_location.dart';
 import 'widgets/table_export.dart';
 
 // Forces every keystroke to uppercase, cursor position preserved — applied
@@ -4354,6 +4355,671 @@ List<Map<String, dynamic>> siteGpsLocations(Map<String, dynamic> data) {
   return [];
 }
 
+// ---------------- SITE LOCATION EDITOR (set / share a site's GPS points) ----------------
+// Writes ONLY sites/{id}.gpsLocations (same field + entry shape
+// {latitude, longitude, label} the old "Capture Current Location" button
+// wrote; legacy latitude/longitude are folded in via siteGpsLocations and
+// never removed). Arrival detection, route distances, Live Tracking markers
+// and the unloading feed keep reading the same data.
+enum SiteLocationSaveMode { add, replace }
+
+Future<void> applySiteLocation({
+  required FirebaseFirestore db,
+  required String siteId,
+  required GeoPointValue point,
+  required String label,
+  SiteLocationSaveMode mode = SiteLocationSaveMode.add,
+  int? replaceIndex,
+}) async {
+  final ref = db.collection('sites').doc(siteId);
+  final existing = siteGpsLocations((await ref.get()).data() ?? <String, dynamic>{});
+  final entry = {'latitude': point.latitude, 'longitude': point.longitude, 'label': label};
+  final updated = [...existing];
+  if (mode == SiteLocationSaveMode.replace &&
+      replaceIndex != null &&
+      replaceIndex >= 0 &&
+      replaceIndex < updated.length) {
+    updated[replaceIndex] = entry;
+  } else {
+    updated.add(entry);
+  }
+  await ref.update({'gpsLocations': updated});
+}
+
+Future<TruckGpsFix?> fetchTruckGpsFix(String gpsDeviceId) async {
+  final devices = await VehicleKmCache.devices();
+  final positions = await VehicleKmCache.positions();
+  return truckGpsFixFrom(gpsDeviceId: gpsDeviceId, devices: devices, positions: positions);
+}
+
+// Candidate point + where it came from (used as the default label).
+class SiteLocationCandidate {
+  final GeoPointValue point;
+  final String label;
+  const SiteLocationCandidate(this.point, this.label);
+}
+
+class SiteLocationEditor extends StatefulWidget {
+  final String siteId;
+  final String siteName;
+  // Test seams — production call sites omit them.
+  final FirebaseFirestore? firestoreOverride;
+  final String? currentUidOverride;
+  final Future<GeoPointValue?> Function()? currentPositionOverride;
+  final Future<TruckGpsFix?> Function(String gpsDeviceId)? truckFixOverride;
+  final Widget Function(GeoPointValue? initial, ValueChanged<GeoPointValue> onPicked)? mapBuilderOverride;
+  final DateTime Function()? nowOverride;
+  const SiteLocationEditor({
+    super.key,
+    required this.siteId,
+    required this.siteName,
+    this.firestoreOverride,
+    this.currentUidOverride,
+    this.currentPositionOverride,
+    this.truckFixOverride,
+    this.mapBuilderOverride,
+    this.nowOverride,
+  });
+
+  @override
+  State<SiteLocationEditor> createState() => _SiteLocationEditorState();
+}
+
+class _SiteLocationEditorState extends State<SiteLocationEditor> {
+  FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
+  bool _canEdit = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRole();
+  }
+
+  @override
+  void didUpdateWidget(covariant SiteLocationEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.currentUidOverride != widget.currentUidOverride) _loadRole();
+  }
+
+  Future<void> _loadRole() async {
+    final uid = widget.currentUidOverride ?? FirebaseAuth.instance.currentUser?.uid;
+    var canEdit = false;
+    if (uid != null) {
+      try {
+        final role = (await _db.collection('users').doc(uid).get()).data()?['role'];
+        canEdit = role == 'admin' || role == 'owner';
+      } catch (_) {}
+    }
+    if (mounted) setState(() => _canEdit = canEdit);
+  }
+
+  void _snack(String msg, {bool error = false}) {
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+      content: Text(msg),
+      backgroundColor: error ? Colors.red[700] : null,
+    ));
+  }
+
+  Future<void> _copy(String text, String done) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    _snack(done);
+  }
+
+  Future<void> _open(GeoPointValue p) async {
+    final ok = await launchUrl(Uri.parse(googleMapsLinkFor(p.latitude, p.longitude)),
+        mode: LaunchMode.externalApplication);
+    if (!ok) _snack('Could not open Google Maps.', error: true);
+  }
+
+  // ---- the four sources ----
+  Future<SiteLocationCandidate?> _fromCurrentLocation() async {
+    try {
+      final override = widget.currentPositionOverride;
+      GeoPointValue? p;
+      if (override != null) {
+        p = await override();
+      } else {
+        if (!await TruckLocationService.requestPermission()) {
+          _snack('Location permission is required to capture this location.', error: true);
+          return null;
+        }
+        final pos = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
+        );
+        p = GeoPointValue(pos.latitude, pos.longitude);
+      }
+      return p == null ? null : SiteLocationCandidate(p, 'CURRENT LOCATION');
+    } catch (e) {
+      _snack('Failed to get the current location: $e', error: true);
+      return null;
+    }
+  }
+
+  Future<SiteLocationCandidate?> _fromTruck() async {
+    final trucks = await _db.collection('trucks').get();
+    final withGps = trucks.docs
+        .where((d) => (d.data()['gpsDeviceId'] ?? '').toString().trim().isNotEmpty)
+        .toList()
+      ..sort((a, b) {
+        final ac = a.data()['isCompanyTruck'] == true ? 0 : 1;
+        final bc = b.data()['isCompanyTruck'] == true ? 0 : 1;
+        if (ac != bc) return ac.compareTo(bc);
+        return (a.data()['truckNumber'] ?? '').toString().compareTo((b.data()['truckNumber'] ?? '').toString());
+      });
+    if (!mounted) return null;
+    return showDialog<SiteLocationCandidate>(
+      context: context,
+      builder: (ctx) => _TruckGpsPickerDialog(
+        trucks: [for (final d in withGps) d.data()],
+        fetchFix: widget.truckFixOverride ?? fetchTruckGpsFix,
+        now: widget.nowOverride ?? DateTime.now,
+      ),
+    );
+  }
+
+  Future<SiteLocationCandidate?> _fromMap(GeoPointValue? initial) async {
+    final p = await Navigator.of(context).push<GeoPointValue>(MaterialPageRoute(
+      builder: (_) => SiteMapPickerScreen(
+        siteName: widget.siteName,
+        initial: initial,
+        mapBuilderOverride: widget.mapBuilderOverride,
+      ),
+    ));
+    return p == null ? null : SiteLocationCandidate(p, 'MAP PICK');
+  }
+
+  Future<SiteLocationCandidate?> _fromLink() => showDialog<SiteLocationCandidate>(
+        context: context,
+        builder: (_) => const _MapsLinkPasteDialog(),
+      );
+
+  Future<void> _setLocation(List<Map<String, dynamic>> existing) async {
+    final initial = existing.isEmpty
+        ? null
+        : GeoPointValue((existing.first['latitude'] as num).toDouble(),
+            (existing.first['longitude'] as num).toDouble());
+    final source = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(title: Text('Set location', style: TextStyle(fontWeight: FontWeight.bold))),
+            for (final o in const [
+              ('current', Icons.my_location, 'Use my current location', 'Stand at the site with this device'),
+              ('truck', Icons.local_shipping, 'From a truck’s GPS', 'Latest Traccar position of a truck at the site'),
+              ('map', Icons.map, 'Pick on Google Map', 'Tap / drag the pin on the map'),
+              ('link', Icons.link, 'Paste Google Maps link / coordinates', 'Full link, ?q=, @lat,lng or "7.29, 80.63"'),
+            ])
+              ListTile(
+                key: ValueKey('site-location-source-${o.$1}'),
+                leading: Icon(o.$2),
+                title: Text(o.$3),
+                subtitle: Text(o.$4),
+                onTap: () => Navigator.pop(ctx, o.$1),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (source == null || !mounted) return;
+    final candidate = switch (source) {
+      'current' => await _fromCurrentLocation(),
+      'truck' => await _fromTruck(),
+      'map' => await _fromMap(initial),
+      _ => await _fromLink(),
+    };
+    if (candidate == null || !mounted) return;
+    await _confirmAndSave(candidate, existing);
+  }
+
+  Future<void> _confirmAndSave(SiteLocationCandidate c, List<Map<String, dynamic>> existing) async {
+    final labelCtl = TextEditingController(text: c.label);
+    var mode = SiteLocationSaveMode.add;
+    var replaceIndex = 0;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setD) => AlertDialog(
+          title: const Text('Use this location?'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${c.point}', key: const ValueKey('site-location-confirm-coords')),
+                TextButton.icon(
+                  onPressed: () => _open(c.point),
+                  icon: const Icon(Icons.open_in_new, size: 16),
+                  label: const Text('Check in Google Maps'),
+                ),
+                TextField(
+                  key: const ValueKey('site-location-confirm-label'),
+                  controller: labelCtl,
+                  inputFormatters: [UpperCaseTextFormatter()],
+                  textCapitalization: TextCapitalization.characters,
+                  decoration: const InputDecoration(labelText: 'Label', hintText: 'e.g. Entrance 2, Gate B'),
+                ),
+                if (existing.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  ListTile(
+                    key: const ValueKey('site-location-mode-add'),
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(mode == SiteLocationSaveMode.add
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked),
+                    title: const Text('Add as a new point'),
+                    onTap: () => setD(() => mode = SiteLocationSaveMode.add),
+                  ),
+                  for (var i = 0; i < existing.length; i++)
+                    ListTile(
+                      key: ValueKey('site-location-mode-replace-$i'),
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(mode == SiteLocationSaveMode.replace && replaceIndex == i
+                          ? Icons.radio_button_checked
+                          : Icons.radio_button_unchecked),
+                      title: Text('Replace "${existing[i]['label'] ?? 'Location ${i + 1}'}"'),
+                      onTap: () => setD(() {
+                        mode = SiteLocationSaveMode.replace;
+                        replaceIndex = i;
+                      }),
+                    ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            ElevatedButton(
+              key: const ValueKey('site-location-confirm-save'),
+              onPressed: () {
+                if (labelCtl.text.trim().isEmpty) return;
+                Navigator.pop(ctx, true);
+              },
+              child: const Text('SAVE'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return;
+    try {
+      await applySiteLocation(
+        db: _db,
+        siteId: widget.siteId,
+        point: c.point,
+        label: labelCtl.text.trim(),
+        mode: mode,
+        replaceIndex: replaceIndex,
+      );
+      _snack('Saved "${labelCtl.text.trim()}" (${c.point})');
+    } catch (e) {
+      _snack('Not saved: ${e is FirebaseException ? e.code : e}', error: true);
+    }
+  }
+
+  Future<void> _delete(List<Map<String, dynamic>> locations, int i) async {
+    final updated = List<Map<String, dynamic>>.from(locations)..removeAt(i);
+    await _db.collection('sites').doc(widget.siteId).update({'gpsLocations': updated});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
+      stream: _db.collection('sites').doc(widget.siteId).snapshots(),
+      builder: (context, snap) {
+        final data = snap.data?.data();
+        final locations = data == null ? <Map<String, dynamic>>[] : siteGpsLocations(data);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (locations.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 8),
+                child: Text('No location', key: ValueKey('site-location-none'), style: TextStyle(color: Colors.grey)),
+              ),
+            for (var i = 0; i < locations.length; i++)
+              _pointTile(locations, i),
+            if (_canEdit) ...[
+              const SizedBox(height: 8),
+              ElevatedButton.icon(
+                key: const ValueKey('site-location-set'),
+                onPressed: () => _setLocation(locations),
+                icon: const Icon(Icons.add_location_alt),
+                label: Text(locations.isEmpty ? 'Set location' : 'Set / add location'),
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _pointTile(List<Map<String, dynamic>> locations, int i) {
+    final p = GeoPointValue((locations[i]['latitude'] as num).toDouble(), (locations[i]['longitude'] as num).toDouble());
+    final label = (locations[i]['label'] ?? 'Location ${i + 1}').toString();
+    final link = googleMapsLinkFor(p.latitude, p.longitude);
+    return Padding(
+      key: ValueKey('site-location-point-$i'),
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          const Icon(Icons.location_on, color: Colors.teal, size: 20),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label, overflow: TextOverflow.ellipsis),
+                Text(p.toString(), style: const TextStyle(fontSize: 12, color: Colors.black54)),
+              ],
+            ),
+          ),
+          IconButton(
+            key: ValueKey('site-location-open-$i'),
+            tooltip: 'Open in Google Maps',
+            icon: const Icon(Icons.open_in_new, size: 20),
+            onPressed: () => _open(p),
+          ),
+          IconButton(
+            key: ValueKey('site-location-copy-$i'),
+            tooltip: 'Copy Google Maps link',
+            icon: const Icon(Icons.copy, size: 20),
+            onPressed: () => _copy(link, 'Google Maps link copied'),
+          ),
+          IconButton(
+            key: ValueKey('site-location-share-$i'),
+            tooltip: 'Share (copies a message)',
+            icon: const Icon(Icons.share, size: 20),
+            onPressed: () => _copy('${widget.siteName} — $label: $link', 'Location message copied — paste it to share'),
+          ),
+          if (_canEdit)
+            IconButton(
+              key: ValueKey('site-location-delete-$i'),
+              tooltip: 'Delete',
+              icon: const Icon(Icons.delete, color: Colors.red, size: 20),
+              onPressed: () => _delete(locations, i),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TruckGpsPickerDialog extends StatefulWidget {
+  final List<Map<String, dynamic>> trucks;
+  final Future<TruckGpsFix?> Function(String gpsDeviceId) fetchFix;
+  final DateTime Function() now;
+  const _TruckGpsPickerDialog({required this.trucks, required this.fetchFix, required this.now});
+  @override
+  State<_TruckGpsPickerDialog> createState() => _TruckGpsPickerDialogState();
+}
+
+class _TruckGpsPickerDialogState extends State<_TruckGpsPickerDialog> {
+  String _q = '';
+  Map<String, dynamic>? _truck;
+  TruckGpsFix? _fix;
+  bool _loading = false;
+  String? _error;
+
+  Future<void> _pick(Map<String, dynamic> t) async {
+    setState(() {
+      _truck = t;
+      _fix = null;
+      _error = null;
+      _loading = true;
+    });
+    try {
+      final fix = await widget.fetchFix((t['gpsDeviceId'] ?? '').toString());
+      setState(() {
+        _fix = fix;
+        if (fix == null) _error = 'No GPS position found for this truck.';
+      });
+    } catch (e) {
+      setState(() => _error = 'Could not read GPS: $e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final list = widget.trucks
+        .where((t) => vehicleMatchKey((t['truckNumber'] ?? '').toString()).contains(vehicleMatchKey(_q)))
+        .toList();
+    final fix = _fix;
+    final now = widget.now();
+    return AlertDialog(
+      title: const Text('From a truck’s GPS'),
+      content: SizedBox(
+        width: 380,
+        child: _truck == null
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    key: const ValueKey('site-location-truck-search'),
+                    decoration: const InputDecoration(prefixIcon: Icon(Icons.search), hintText: 'Search truck number'),
+                    onChanged: (v) => setState(() => _q = v),
+                  ),
+                  if (list.isEmpty)
+                    const Padding(padding: EdgeInsets.all(12), child: Text('No trucks with a GPS device.')),
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: [
+                        for (final t in list)
+                          ListTile(
+                            key: ValueKey('site-location-truck-${t['truckNumber']}'),
+                            dense: true,
+                            leading: const Icon(Icons.local_shipping),
+                            title: Text((t['truckNumber'] ?? '').toString()),
+                            subtitle: Text(t['isCompanyTruck'] == true ? 'Company' : 'Private / not set'),
+                            onTap: () => _pick(t),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              )
+            : Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('Truck ${_truck!['truckNumber']}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 8),
+                  if (_loading) const LinearProgressIndicator(),
+                  if (_error != null) Text(_error!, style: TextStyle(color: Colors.red[700])),
+                  if (fix != null) ...[
+                    Text(fix.point.toString(), key: const ValueKey('site-location-truck-coords')),
+                    Text(
+                      'Last seen ${formatFixAge(fix.age(now))}'
+                      '${fix.speedKmh == null ? '' : ', ${fix.speedKmh!.round()} km/h'}',
+                      key: const ValueKey('site-location-truck-last-seen'),
+                    ),
+                    if (fix.isStale(now))
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          'Warning: this position is more than 15 minutes old — the truck may not be at the site now.',
+                          key: const ValueKey('site-location-truck-stale'),
+                          style: TextStyle(color: Colors.orange[900]),
+                        ),
+                      ),
+                    if ((fix.speedKmh ?? 0) > 5)
+                      Text('The truck is moving — wait until it is parked at the site.',
+                          style: TextStyle(color: Colors.orange[900], fontSize: 12)),
+                  ],
+                ],
+              ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        if (_truck != null)
+          TextButton(onPressed: () => setState(() => _truck = null), child: const Text('Back')),
+        if (fix != null)
+          ElevatedButton(
+            key: const ValueKey('site-location-truck-use'),
+            onPressed: () => Navigator.pop(
+              context,
+              SiteLocationCandidate(fix.point, 'TRUCK ${_truck!['truckNumber']} GPS'),
+            ),
+            child: const Text('USE THIS POSITION'),
+          ),
+      ],
+    );
+  }
+}
+
+class _MapsLinkPasteDialog extends StatefulWidget {
+  const _MapsLinkPasteDialog();
+  @override
+  State<_MapsLinkPasteDialog> createState() => _MapsLinkPasteDialogState();
+}
+
+class _MapsLinkPasteDialogState extends State<_MapsLinkPasteDialog> {
+  final _ctl = TextEditingController();
+  MapsLinkParseResult? _result;
+
+  @override
+  void dispose() {
+    _ctl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final r = _result;
+    return AlertDialog(
+      title: const Text('Paste Google Maps link'),
+      content: SizedBox(
+        width: 380,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              key: const ValueKey('site-location-link-input'),
+              controller: _ctl,
+              maxLines: 3,
+              minLines: 1,
+              decoration: const InputDecoration(
+                hintText: 'https://www.google.com/maps/... or 7.2906, 80.6337',
+              ),
+              onChanged: (v) => setState(() => _result = v.trim().isEmpty ? null : parseMapsLinkOrCoordinates(v)),
+            ),
+            const SizedBox(height: 8),
+            if (r != null && r.ok)
+              Text('Found: ${r.point}', key: const ValueKey('site-location-link-found'),
+                  style: TextStyle(color: Colors.green[800])),
+            if (r != null && !r.ok)
+              Text(r.error!, key: const ValueKey('site-location-link-error'),
+                  style: TextStyle(color: r.isShortLink ? Colors.orange[900] : Colors.red[700])),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+        ElevatedButton(
+          key: const ValueKey('site-location-link-use'),
+          onPressed: r != null && r.ok
+              ? () => Navigator.pop(context, SiteLocationCandidate(r.point!, 'MAPS LINK'))
+              : null,
+          child: const Text('USE'),
+        ),
+      ],
+    );
+  }
+}
+
+// Full-screen map picker: tap to drop the pin, drag it, satellite toggle,
+// "Use this location". Starts at the site's existing point, else Sri Lanka.
+class SiteMapPickerScreen extends StatefulWidget {
+  final String siteName;
+  final GeoPointValue? initial;
+  final Widget Function(GeoPointValue? initial, ValueChanged<GeoPointValue> onPicked)? mapBuilderOverride;
+  const SiteMapPickerScreen({super.key, required this.siteName, this.initial, this.mapBuilderOverride});
+  @override
+  State<SiteMapPickerScreen> createState() => _SiteMapPickerScreenState();
+}
+
+class _SiteMapPickerScreenState extends State<SiteMapPickerScreen> {
+  GeoPointValue? _picked;
+  bool _satellite = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _picked = widget.initial;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    void onPicked(GeoPointValue p) => setState(() => _picked = p);
+    final start = widget.initial ?? const GeoPointValue(7.8731, 80.7718);
+    final map = widget.mapBuilderOverride?.call(widget.initial, onPicked) ??
+        GoogleMap(
+          initialCameraPosition: CameraPosition(
+            target: LatLng(start.latitude, start.longitude),
+            zoom: widget.initial == null ? 7.5 : 17,
+          ),
+          mapType: _satellite ? MapType.hybrid : MapType.normal,
+          onTap: (ll) => onPicked(GeoPointValue(ll.latitude, ll.longitude)),
+          markers: {
+            if (_picked != null)
+              Marker(
+                markerId: const MarkerId('site-pick'),
+                position: LatLng(_picked!.latitude, _picked!.longitude),
+                draggable: true,
+                onDragEnd: (ll) => onPicked(GeoPointValue(ll.latitude, ll.longitude)),
+              ),
+          },
+        );
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('Pick location — ${widget.siteName}', overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            key: const ValueKey('site-map-satellite'),
+            tooltip: _satellite ? 'Map view' : 'Satellite view',
+            icon: Icon(_satellite ? Icons.map : Icons.satellite_alt),
+            onPressed: () => setState(() => _satellite = !_satellite),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Expanded(child: map),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _picked == null ? 'Tap the map to drop the pin' : '${_picked!}',
+                      key: const ValueKey('site-map-picked'),
+                    ),
+                  ),
+                  ElevatedButton(
+                    key: const ValueKey('site-map-use'),
+                    onPressed: _picked == null ? null : () => Navigator.pop(context, _picked),
+                    child: const Text('USE THIS LOCATION'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 // ---------------- SITE MANAGEMENT SCREEN ----------------
 class SiteManagementScreen extends StatefulWidget {
   const SiteManagementScreen({super.key});
@@ -4429,207 +5095,28 @@ class _SiteManagementScreenState extends State<SiteManagementScreen> {
     await FirebaseFirestore.instance.collection('sites').doc(docId).delete();
   }
 
-  // Appends a new {latitude, longitude, label} entry to the site's
-  // gpsLocations list — reuses TruckLocationService.requestPermission()
-  // (the same Geolocator permission flow Truck Trip Tracking already uses)
-  // rather than duplicating that permission-request logic here. Reads the
-  // site doc fresh right before writing (via siteGpsLocations, which also
-  // folds in the old single-field site's point as an "Original Location"
-  // entry the first time this runs) so a capture always appends onto
-  // whatever is actually there, never overwrites.
-  Future<void> _captureSiteGpsLocation(
-    String docId,
-    TextEditingController labelController,
-  ) async {
-    final label = labelController.text.trim();
-    if (label.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Please enter a label for this location.'),
-        ),
-      );
-      return;
-    }
-
-    final hasPermission = await TruckLocationService.requestPermission();
-    if (!hasPermission) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Location permission is required to capture this location.',
-            ),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
-      return;
-    }
-
-    try {
-      final position = await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
-      );
-      final doc = await FirebaseFirestore.instance
-          .collection('sites')
-          .doc(docId)
-          .get();
-      final existing = siteGpsLocations(doc.data() ?? <String, dynamic>{});
-      final updated = [
-        ...existing,
-        {
-          'latitude': position.latitude,
-          'longitude': position.longitude,
-          'label': label,
-        },
-      ];
-      await FirebaseFirestore.instance.collection('sites').doc(docId).update({
-        'gpsLocations': updated,
-      });
-      labelController.clear();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Captured "$label" (${position.latitude.toStringAsFixed(4)}, '
-              '${position.longitude.toStringAsFixed(4)})',
-            ),
-            backgroundColor: Colors.green,
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to capture location: $e')),
-        );
-      }
-    }
-  }
-
-  Future<void> _deleteSiteGpsLocation(
-    String docId,
-    List<Map<String, dynamic>> currentLocations,
-    int index,
-  ) async {
-    final updated = List<Map<String, dynamic>>.from(currentLocations)
-      ..removeAt(index);
-    await FirebaseFirestore.instance.collection('sites').doc(docId).update({
-      'gpsLocations': updated,
-    });
-  }
-
+  // Site GPS points: view / open / copy / share for everyone who reaches
+  // this screen; Set location (current location, a truck's GPS, map pick,
+  // pasted Google Maps link) and delete for admin / owner — see
+  // SiteLocationEditor.
   void _showSetLocationDialog(String docId, String siteName) {
-    final labelController = TextEditingController();
     showDialog(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
+      builder: (dialogContext) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Text('$siteName — GPS Locations'),
+        content: SizedBox(
+          width: 460,
+          child: SingleChildScrollView(
+            child: SiteLocationEditor(siteId: docId, siteName: siteName),
           ),
-          title: Text('$siteName — GPS Locations'),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Live via StreamBuilder rather than a local list copy —
-                  // captures/deletes write straight to Firestore, so this
-                  // reflects them immediately with no manual dialog-state
-                  // bookkeeping needed for the list itself.
-                  StreamBuilder<DocumentSnapshot>(
-                    stream: FirebaseFirestore.instance
-                        .collection('sites')
-                        .doc(docId)
-                        .snapshots(),
-                    builder: (context, snapshot) {
-                      final data =
-                          snapshot.data?.data() as Map<String, dynamic>?;
-                      final locations = data == null
-                          ? <Map<String, dynamic>>[]
-                          : siteGpsLocations(data);
-                      if (locations.isEmpty) {
-                        return const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 8),
-                          child: Text(
-                            'No GPS locations captured yet.',
-                            style: TextStyle(color: Colors.grey),
-                          ),
-                        );
-                      }
-                      return Column(
-                        children: [
-                          for (var i = 0; i < locations.length; i++)
-                            ListTile(
-                              dense: true,
-                              contentPadding: EdgeInsets.zero,
-                              leading: const Icon(
-                                Icons.location_on,
-                                color: Colors.teal,
-                              ),
-                              title: Text(
-                                (locations[i]['label'] ?? 'Location ${i + 1}')
-                                    .toString(),
-                              ),
-                              subtitle: Text(
-                                '${(locations[i]['latitude'] as num).toStringAsFixed(4)}, '
-                                '${(locations[i]['longitude'] as num).toStringAsFixed(4)}',
-                              ),
-                              trailing: IconButton(
-                                icon: const Icon(
-                                  Icons.delete,
-                                  color: Colors.red,
-                                  size: 20,
-                                ),
-                                onPressed: () =>
-                                    _deleteSiteGpsLocation(docId, locations, i),
-                              ),
-                            ),
-                        ],
-                      );
-                    },
-                  ),
-                  const Divider(),
-                  TextField(
-                    controller: labelController,
-                    // Rebuilds the dialog so the capture button's label
-                    // below stays in sync with what's typed here.
-                    onChanged: (_) => setDialogState(() {}),
-                    inputFormatters: [UpperCaseTextFormatter()],
-                    textCapitalization: TextCapitalization.characters,
-                    decoration: const InputDecoration(
-                      labelText: 'Label',
-                      hintText: 'e.g. Entrance 2, Gate B',
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton.icon(
-                      onPressed: () =>
-                          _captureSiteGpsLocation(docId, labelController),
-                      icon: const Icon(Icons.my_location),
-                      label: Text(
-                        '+ Capture Current Location as '
-                        '"${labelController.text.trim().isEmpty ? '...' : labelController.text.trim()}"',
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Done'),
-            ),
-          ],
         ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Done'),
+          ),
+        ],
       ),
     );
   }
@@ -5154,6 +5641,13 @@ class _SiteManagementScreenState extends State<SiteManagementScreen> {
                 title: Row(
                   children: [
                     Flexible(child: Text(siteName)),
+                    if (gpsLocationCount == 0) ...[
+                      const SizedBox(width: 8),
+                      const Text(
+                        'No location',
+                        style: TextStyle(color: Colors.grey, fontSize: 11),
+                      ),
+                    ],
                     if (gpsLocationCount > 0) ...[
                       const SizedBox(width: 8),
                       Text(
