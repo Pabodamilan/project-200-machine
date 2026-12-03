@@ -46,6 +46,28 @@ import 'app_theme.dart';
 import 'widgets/truck_parts_map.dart';
 import 'widgets/data_table_view.dart';
 import 'site_location.dart';
+import 'fuel_screens.dart'
+    show
+        FuelVouchersScreen,
+        FuelVouchersEntry,
+        FuelRepo,
+        FuelUser,
+        FuelGpsKmFetcher,
+        loadFuelUser,
+        loadFuelTrucks,
+        loadActiveVouchersWithSummaries,
+        showFuelTruckPicker,
+        FuelVoucherChoiceChips,
+        linkFuelFillToEntry,
+        retryLinkedFuelFill,
+        watchTruckKmCache,
+        fuelDur,
+        kFuelCurve;
+import 'fuel_logic.dart'
+    show kAllFuelPerms, kPermFuelView, kFuelPermLabels, effectiveFuelPerms, toggleFuelPerm,
+        fuelViewLocked, isFuelAdminRole, describeFuelPerms, hasFuelPerm, FuelVoucher, VoucherSummary,
+        FuelFill, GpsKmReading, isGpsKmStale, formatRs, formatKm, kMoneyEpsilon, kFuelFillNoteMax, colomboYmd,
+        kmUpdatedAgoText, shouldWriteKmCache, kKmCacheClientMinInterval;
 import 'widgets/table_export.dart';
 
 // Forces every keystroke to uppercase, cursor position preserved — applied
@@ -1946,6 +1968,18 @@ class AdminDashboard extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           _WebStaggeredFadeIn(
+            index: 12,
+            child: _buildMenuCard(
+              context,
+              icon: Icons.receipt_long,
+              title: 'Fuel Vouchers',
+              subtitle: 'Vouchers, fills and km/L per truck',
+              color: Colors.deepOrange,
+              onTap: () => pushWebAware(context, const FuelVouchersScreen()),
+            ),
+          ),
+          const SizedBox(height: 12),
+          _WebStaggeredFadeIn(
             index: 13,
             child: _buildMenuCard(
               context,
@@ -2209,6 +2243,14 @@ class AdminDashboard extends StatelessWidget {
             onTap: () => Navigator.push(
               context,
               FadeSlideRoute(page: const ManagementFuelReportsScreen()),
+            ),
+          ),
+          WebSidebarItem(
+            icon: Icons.receipt_long,
+            label: 'Fuel Vouchers',
+            onTap: () => Navigator.push(
+              context,
+              FadeSlideRoute(page: const FuelVouchersScreen()),
             ),
           ),
           // Admin/Owner always see these — no canAccessTransportRecords
@@ -3400,7 +3442,7 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                                     ? Colors.green
                                     : Colors.grey,
                               ),
-                              tooltip: 'Truck Repair Access',
+                              tooltip: 'User Access',
                               onPressed: () => pushWebAware(
                                 context,
                                 TruckRepairAccessScreen(
@@ -3411,6 +3453,7 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                                           const [])
                                       .map((e) => e.toString())
                                       .toSet(),
+                                  targetUserData: data,
                                 ),
                               ),
                             ),
@@ -6052,6 +6095,14 @@ class _OwnerDashboardState extends State<OwnerDashboard> {
         ),
         const SizedBox(height: 12),
         _appCardTile(
+          index: 5,
+          icon: Icons.receipt_long,
+          title: 'Fuel Vouchers',
+          subtitle: 'Vouchers, fills and km/L per truck',
+          onTap: () => pushWebAware(context, const FuelVouchersScreen()),
+        ),
+        const SizedBox(height: 12),
+        _appCardTile(
           index: 6,
           icon: Icons.build,
           title: 'Vehicle Maintenance',
@@ -6764,6 +6815,14 @@ class _OwnerDashboardState extends State<OwnerDashboard> {
                     FadeSlideRoute(page: const ManagementFuelReportsScreen()),
                   ),
                 ),
+                WebSidebarItem(
+                  icon: Icons.receipt_long,
+                  label: 'Fuel Vouchers',
+                  onTap: () => Navigator.push(
+                    context,
+                    FadeSlideRoute(page: const FuelVouchersScreen()),
+                  ),
+                ),
                 // Admin/Owner always see these — no canAccessTransportRecords
                 // check, that field only gates Management-role accounts.
                 WebSidebarItem(
@@ -6870,6 +6929,8 @@ class _ManagementDashboardState extends State<ManagementDashboard> {
   // elsewhere and this flag is specifically "is this account the
   // restricted-management kind of grantor".
   bool _isManagement = false;
+  // Fuel Vouchers entry — FUEL_VIEW ticked for this user (no role default).
+  bool _hasFuelView = false;
 
   @override
   void initState() {
@@ -6904,6 +6965,7 @@ class _ManagementDashboardState extends State<ManagementDashboard> {
           _hasServiceApprove = hasRepairPerm(data, kPermServiceApprove);
           _hasServiceView = hasRepairPerm(data, kPermServiceView);
           _isManagement = isManagement;
+          _hasFuelView = hasFuelPerm(data, kPermFuelView);
         });
       }
     } catch (_) {
@@ -6955,6 +7017,18 @@ class _ManagementDashboardState extends State<ManagementDashboard> {
                   builder: (_) => const ManagementFuelReportsScreen(),
                 ),
               ),
+            ),
+          ),
+          if (_hasFuelView) const SizedBox(height: 12),
+          if (_hasFuelView)
+          _WebStaggeredFadeIn(
+            index: 0,
+            child: DashboardMenuCard(
+              icon: Icons.receipt_long,
+              title: 'Fuel Vouchers',
+              subtitle: 'Vouchers, fills and km/L per truck',
+              color: Colors.deepOrange,
+              onTap: () => pushWebAware(context, const FuelVouchersScreen()),
             ),
           ),
           const SizedBox(height: 12),
@@ -7169,6 +7243,15 @@ class _ManagementDashboardState extends State<ManagementDashboard> {
                   onTap: () => Navigator.push(
                     context,
                     FadeSlideRoute(page: const ManagementFuelReportsScreen()),
+                  ),
+                ),
+                if (_hasFuelView)
+                WebSidebarItem(
+                  icon: Icons.receipt_long,
+                  label: 'Fuel Vouchers',
+                  onTap: () => Navigator.push(
+                    context,
+                    FadeSlideRoute(page: const FuelVouchersScreen()),
                   ),
                 ),
                 WebSidebarItem(
@@ -16653,8 +16736,18 @@ final xls.ExcelColor kPrivateLoadCellColor = xls.ExcelColor.fromHexString(
 );
 
 // ---------------- MANAGEMENT FUEL REPORTS SCREEN (web-only) ----------------
+// Fuel Reports "Voucher" column text (table + Excel): the linked Fuel
+// Vouchers voucher no., "Not recorded" when that write failed, else empty.
+String fuelEntryVoucherText(Map<String, dynamic> entry) {
+  if (entry['fuelFillSyncError'] != null) return 'Not recorded';
+  return (entry['fuelVoucherNo'] ?? '').toString();
+}
+
 class ManagementFuelReportsScreen extends StatefulWidget {
-  const ManagementFuelReportsScreen({super.key});
+  // Test seams — production call sites omit them.
+  final FirebaseFirestore? firestoreOverride;
+  final String? currentUidOverride;
+  const ManagementFuelReportsScreen({super.key, this.firestoreOverride, this.currentUidOverride});
 
   @override
   State<ManagementFuelReportsScreen> createState() =>
@@ -16674,6 +16767,8 @@ class _ManagementFuelReportsScreenState
     'Amount',
     'Bill Number',
     'Time',
+    // Fuel Vouchers link (empty for entries without a voucher).
+    'Voucher',
   ];
 
   DateTimeRange? _dateRange;
@@ -16693,26 +16788,24 @@ class _ManagementFuelReportsScreenState
   // object on every call, and StreamBuilder resubscribes (blanking the body)
   // whenever it's handed a different stream instance. Building these inline
   // would reintroduce that white-flash bug on every debounced filter change.
-  late final Stream<QuerySnapshot> _fuelEntriesStream = FirebaseFirestore
-      .instance
+  FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
+  late final Stream<QuerySnapshot> _fuelEntriesStream = _db
       .collection('fuel_entries')
       .snapshots();
-  late final Stream<QuerySnapshot> _fuelStationsStream = FirebaseFirestore
-      .instance
+  late final Stream<QuerySnapshot> _fuelStationsStream = _db
       .collection('fuel_stations')
       .snapshots();
-  late final Stream<QuerySnapshot> _supervisorsStream = FirebaseFirestore
-      .instance
+  late final Stream<QuerySnapshot> _supervisorsStream = _db
       .collection('users')
       .where('role', isEqualTo: 'supervisor')
       .snapshots();
 
   // Fetched once — determines whether the Actions/edit column shows at all
   // (admin/owner, or management with canEditReports == true).
-  late final Future<DocumentSnapshot> _currentUserFuture = FirebaseFirestore
-      .instance
+  late final String _currentUid = widget.currentUidOverride ?? FirebaseAuth.instance.currentUser!.uid;
+  late final Future<DocumentSnapshot> _currentUserFuture = _db
       .collection('users')
-      .doc(FirebaseAuth.instance.currentUser!.uid)
+      .doc(_currentUid)
       .get();
 
   @override
@@ -16805,6 +16898,7 @@ class _ManagementFuelReportsScreenState
       data['amount']?.toString() ?? '',
       (data['billNumber'] ?? '').toString(),
       GoogleSheetsService.formatTime(data['createdAt']),
+      fuelEntryVoucherText(data),
     ];
   }
 
@@ -17131,6 +17225,22 @@ class _ManagementFuelReportsScreenState
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
+                // Linked Fuel Vouchers fill: edits here do not change it.
+                if ((data['fuelVoucherNo'] ?? '').toString().isNotEmpty)
+                  Container(
+                    key: const ValueKey('fuel-entry-linked-warning'),
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.orange[50],
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      'This entry is linked to voucher ${data['fuelVoucherNo']}. Changes here do not '
+                      'update the voucher fill — void / re-enter the fill in Fuel Vouchers too.',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
                 TextField(
                   controller: stationController,
                   inputFormatters: [UpperCaseTextFormatter()],
@@ -17332,8 +17442,8 @@ class _ManagementFuelReportsScreenState
 
             try {
               final billNumber = billNumberController.text.trim();
-              await FirebaseFirestore.instance.collection('fuel_entries').add({
-                'supervisorUid': FirebaseAuth.instance.currentUser!.uid,
+              await _db.collection('fuel_entries').add({
+                'supervisorUid': _currentUid,
                 'supervisorName': supervisorName,
                 'fuelStationId': selectedStationId,
                 'fuelStationName': selectedStationName,
@@ -17595,11 +17705,60 @@ class _ManagementFuelReportsScreenState
     }
   }
 
+  // Voucher column: voucher no.; a flagged entry (voucher record failed)
+  // shows "Voucher not recorded" + Retry for admin / owner.
+  Widget _voucherCell(Map<String, dynamic> data, bool canRetry) {
+    final ref = data['_ref'] as DocumentReference<Map<String, dynamic>>;
+    if (data['fuelFillSyncError'] == null) {
+      return Text((data['fuelVoucherNo'] ?? '').toString());
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Tooltip(
+          message: '${data['fuelFillSyncError']}',
+          child: Container(
+            key: ValueKey('fuel-report-not-recorded-${ref.id}'),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(color: Colors.orange[50], borderRadius: BorderRadius.circular(10)),
+            child: Text('Voucher not recorded', style: TextStyle(fontSize: 11, color: Colors.orange[900])),
+          ),
+        ),
+        if (canRetry)
+          IconButton(
+            key: ValueKey('fuel-report-retry-${ref.id}'),
+            tooltip: 'Retry voucher record',
+            icon: const Icon(Icons.refresh, size: 18),
+            onPressed: () => _retryVoucherRecord(ref, data),
+          ),
+      ],
+    );
+  }
+
+  Future<void> _retryVoucherRecord(DocumentReference<Map<String, dynamic>> ref, Map<String, dynamic> data) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      final me = (await _db.collection('users').doc(_currentUid).get()).data();
+      await retryLinkedFuelFill(
+        db: _db,
+        entryRef: ref,
+        entry: data,
+        uid: _currentUid,
+        name: (me?['name'] ?? '').toString(),
+      );
+      messenger.showSnackBar(const SnackBar(content: Text('Voucher record saved.')));
+    } catch (e) {
+      final msg = e is FirebaseException ? e.code : (e is StateError ? e.message : '$e');
+      messenger.showSnackBar(SnackBar(content: Text('Retry failed: $msg')));
+    }
+  }
+
   Widget _buildTable(
     List<Map<String, dynamic>> records,
     bool canEdit,
-    String currentUserName,
-  ) {
+    String currentUserName, {
+    bool canRetry = false,
+  }) {
     final truckNumberColIndex = 1 + _columns.indexOf('Truck Number');
     final billNumberColIndex = 1 + _columns.indexOf('Bill Number');
 
@@ -17674,7 +17833,8 @@ class _ManagementFuelReportsScreenState
                     ),
                   ),
                 ),
-              ...values.map((v) => DataCell(Text(v))),
+              ...values.take(values.length - 1).map((v) => DataCell(Text(v))),
+              DataCell(_voucherCell(data, canRetry)),
               DataCell(
                 IconButton(
                   icon: Icon(
@@ -17847,6 +18007,7 @@ class _ManagementFuelReportsScreenState
                       filtered,
                       canEdit,
                       (userData?['name'] ?? '').toString(),
+                      canRetry: role == 'admin' || role == 'owner',
                     ),
                   ],
                 ),
@@ -21202,7 +21363,21 @@ class SupervisorChoiceScreen extends StatelessWidget {
 // ---------------- FUEL ENTRY SCREEN ----------------
 class FuelEntryScreen extends StatefulWidget {
   final String supervisorName;
-  const FuelEntryScreen({super.key, required this.supervisorName});
+  // Test seams — every production call site omits them.
+  final FirebaseFirestore? firestoreOverride;
+  final String? currentUidOverride;
+  final FuelGpsKmFetcher? gpsKmOverride;
+  final DateTime Function()? nowOverride;
+  final String? billPhotoOverride;
+  const FuelEntryScreen({
+    super.key,
+    required this.supervisorName,
+    this.firestoreOverride,
+    this.currentUidOverride,
+    this.gpsKmOverride,
+    this.nowOverride,
+    this.billPhotoOverride,
+  });
 
   @override
   State<FuelEntryScreen> createState() => _FuelEntryScreenState();
@@ -21215,9 +21390,217 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
   final _litersController = TextEditingController();
   final _amountController = TextEditingController();
   final _billNumberController = TextEditingController();
-  String? _billPhotoBase64;
+  late String? _billPhotoBase64 = widget.billPhotoOverride;
   String _errorText = '';
   bool _isSubmitting = false;
+
+  FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
+  String get _uid => widget.currentUidOverride ?? FirebaseAuth.instance.currentUser!.uid;
+  DateTime get _now => (widget.nowOverride ?? DateTime.now)();
+
+  // ---- Optional fuel voucher (Fuel Vouchers feature) ----
+  // Shown only when this user has FUEL_ENTER and an active voucher exists;
+  // otherwise the form below is exactly the old one. The fuel_entries save
+  // + Google Sheet row never depend on it: the linked fuel_fills record is
+  // written AFTER, as a separate best-effort write (see _linkVoucherFill).
+  late final FuelRepo _fuelRepo = FuelRepo(_db);
+  FuelUser? _fuelUser;
+  List<FuelVoucher> _vouchers = const [];
+  Map<String, VoucherSummary> _voucherSums = const {};
+  List<QueryDocumentSnapshot<Map<String, dynamic>>> _trucks = const [];
+  String? _voucherId;
+  String? _voucherError;
+  QueryDocumentSnapshot<Map<String, dynamic>>? _pickedTruck;
+  FuelFill? _lastFill;
+  GpsKmReading? _gps;
+  bool _gpsLoading = false;
+  bool _fullTank = true;
+  bool _noteOpen = false;
+  final _manualKmController = TextEditingController();
+  final _fillNoteController = TextEditingController();
+  late String _fillId = _fuelRepo.fillsRef.doc().id;
+
+  bool get _voucherEnabled => (_fuelUser?.canEnter ?? false) && _vouchers.isNotEmpty;
+  FuelVoucher? get _voucher =>
+      _voucherId == null ? null : _vouchers.where((v) => v.id == _voucherId).firstOrNull;
+  bool get _gpsStale =>
+      _gps == null || isGpsKmStale(_gps!, now: _now, previousFillKm: _lastFill?.kmAtFill);
+
+  @override
+  void initState() {
+    super.initState();
+    _loadVoucherSection();
+  }
+
+  @override
+  void dispose() {
+    _manualKmController.dispose();
+    _fillNoteController.dispose();
+    _kmSub?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _loadVoucherSection() async {
+    try {
+      final user = await loadFuelUser(_db, widget.currentUidOverride);
+      if (!user.canEnter) {
+        if (mounted) setState(() => _fuelUser = user);
+        return;
+      }
+      final active = await loadActiveVouchersWithSummaries(_fuelRepo);
+      final trucks = active.vouchers.isEmpty ? <QueryDocumentSnapshot<Map<String, dynamic>>>[] : await loadFuelTrucks(_db);
+      if (!mounted) return;
+      setState(() {
+        _fuelUser = user;
+        _vouchers = active.vouchers;
+        _voucherSums = active.sums;
+        _trucks = trucks;
+        _voucherId = active.vouchers.length == 1 ? active.vouchers.single.id : null;
+      });
+    } catch (_) {
+      // Voucher section stays hidden; the old form works as before.
+    }
+  }
+
+  void _selectVoucher(String? id) {
+    if (id == null) {
+      setState(() {
+        _voucherId = null;
+        _voucherError = null;
+      });
+      return;
+    }
+    final amount = double.tryParse(_amountController.text.trim());
+    final balance = _voucherSums[id]?.balance ?? 0;
+    if (amount != null && amount > balance + kMoneyEpsilon) {
+      setState(() => _voucherError =
+          'Amount is more than this voucher\'s balance (${formatRs(balance)} left). Choose another voucher or "No voucher".');
+      return;
+    }
+    setState(() {
+      _voucherId = id;
+      _voucherError = null;
+    });
+  }
+
+  // Live km from Firestore (vehicle_km_cache) — one listener for the picked
+  // truck, replaced on change, cancelled in dispose. No Traccar call.
+  StreamSubscription<GpsKmReading?>? _kmSub;
+  bool _kmLoaded = false;
+
+  Future<void> _pickTruck() async {
+    final t = await showFuelTruckPicker(context, _trucks);
+    if (t == null || !mounted) return;
+    await _kmSub?.cancel();
+    _kmSub = null;
+    setState(() {
+      _pickedTruck = t;
+      // Same string as the trucks doc — old reports match it as before.
+      _truckNumberController.text = (t.data()['truckNumber'] ?? '').toString();
+      _lastFill = null;
+      _gps = null;
+      _kmLoaded = false;
+      _gpsLoading = widget.gpsKmOverride != null;
+      _manualKmController.clear();
+    });
+    final override = widget.gpsKmOverride;
+    if (override == null) {
+      _kmSub = watchTruckKmCache(_db, (t.data()['truckNumber'] ?? '').toString()).listen((r) {
+        if (!mounted || _pickedTruck?.id != t.id) return;
+        setState(() {
+          _gps = r;
+          _kmLoaded = true;
+        });
+      });
+    }
+    final last = (await _fuelRepo.fillsForTruck(t.id, limit: 5)).where((f) => !f.isVoid).toList()
+      ..sort((a, b) => b.filledAt.compareTo(a.filledAt));
+    final gps = override == null ? null : await override(t.data());
+    if (!mounted || _pickedTruck?.id != t.id) return;
+    setState(() {
+      _lastFill = last.isEmpty ? null : last.first;
+      if (override != null) {
+        _gps = gps;
+        _kmLoaded = true;
+      }
+      _gpsLoading = false;
+    });
+  }
+
+  Future<void> _linkVoucherFill({
+    required DocumentReference<Map<String, dynamic>> entryRef,
+    required String fillId,
+    required FuelVoucher voucher,
+    required QueryDocumentSnapshot<Map<String, dynamic>> truck,
+    required double liters,
+    required double amount,
+    required bool fullTank,
+    required double? kmAtFill,
+    required String kmSource,
+    required bool kmStale,
+    required DateTime filledAt,
+    required String note,
+    required FuelUser user,
+  }) async {
+    try {
+      await linkFuelFillToEntry(
+        repo: _fuelRepo,
+        entryRef: entryRef,
+        fillId: fillId,
+        voucher: voucher,
+        vehicleId: truck.id,
+        truck: truck.data(),
+        litres: liters,
+        amount: amount,
+        fullTank: fullTank,
+        kmAtFill: kmAtFill,
+        kmSource: kmSource,
+        kmStale: kmStale,
+        filledAt: filledAt,
+        uid: user.uid,
+        name: user.name,
+        note: note,
+      );
+    } catch (e) {
+      final code = e is FirebaseException ? e.code : (e is StateError ? e.message : '$e');
+      // Flag the entry (the supervisor may update their own entry) with
+      // what is needed for an admin retry from Fuel Reports.
+      try {
+        await entryRef.update({
+          'fuelFillSyncError': code,
+          'fuelFillId': fillId,
+          'fuelVoucherId': voucher.id,
+          'fuelVoucherNo': voucher.voucherNo,
+          'fuelFillPending': {
+            'fillId': fillId,
+            'voucherId': voucher.id,
+            'vehicleId': truck.id,
+            'litres': liters,
+            'amount': amount,
+            'fullTank': fullTank,
+            'kmAtFill': kmAtFill,
+            'kmSource': kmSource,
+            'kmStale': kmStale,
+            'filledAt': Timestamp.fromDate(filledAt),
+            'note': note,
+            'enteredByUid': user.uid,
+            'enteredByName': user.name,
+          },
+        });
+      } catch (_) {}
+      if (mounted) {
+        // Replaces the "submitted successfully" message right away (SnackBars
+        // otherwise queue behind it).
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(
+          key: const ValueKey('fuel-entry-fill-failed'),
+          backgroundColor: Colors.orange[800],
+          content: const Text('Entry saved, voucher record failed - tell admin'),
+        ));
+      }
+    }
+  }
 
   Future<void> _capturePhoto() async {
     try {
@@ -21259,6 +21642,11 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
       setState(() => _errorText = 'Please select a fuel station.');
       return;
     }
+    // With a voucher chosen the truck comes from the picker (not typed).
+    if (_voucherEnabled && _voucher != null && _pickedTruck == null) {
+      setState(() => _errorText = 'Pick the truck from the list for the voucher record.');
+      return;
+    }
     if (_truckNumberController.text.trim().isEmpty) {
       setState(() => _errorText = 'Please enter a truck number.');
       return;
@@ -21277,6 +21665,26 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
       setState(() => _errorText = 'Bill photo is required.');
       return;
     }
+    final voucher = _voucherEnabled ? _voucher : null;
+    if (voucher != null) {
+      final balance = _voucherSums[voucher.id]?.balance ?? 0;
+      if (amount > balance + kMoneyEpsilon) {
+        setState(() => _errorText =
+            'Amount is more than the voucher balance (${formatRs(balance)} left). Choose another voucher or "No voucher".');
+        return;
+      }
+    }
+    // Voucher fill details captured before the form is cleared below.
+    final fillTruck = voucher == null ? null : _pickedTruck;
+    final manualKm = double.tryParse(_manualKmController.text.trim());
+    final useManualKm = _gpsStale && manualKm != null;
+    final fillId = _fillId;
+    final fillFullTank = _fullTank;
+    final fillKm = useManualKm ? manualKm : _gps?.km;
+    final fillKmStale = !useManualKm && _gpsStale;
+    final fillNote = _fillNoteController.text;
+    final fillAt = _now;
+    final fuelUser = _fuelUser;
 
     setState(() {
       _errorText = '';
@@ -21285,10 +21693,10 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
 
     try {
       final billNumber = _billNumberController.text.trim();
-      final docRef = await FirebaseFirestore.instance
+      final docRef = await _db
           .collection('fuel_entries')
           .add({
-            'supervisorUid': FirebaseAuth.instance.currentUser!.uid,
+            'supervisorUid': _uid,
             'supervisorName': widget.supervisorName,
             'fuelStationId': _selectedStationId,
             'fuelStationName': _selectedStationName,
@@ -21329,12 +21737,41 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
         _selectedStationName = null;
         _billPhotoBase64 = null;
         _isSubmitting = false;
+        _pickedTruck = null;
+        _lastFill = null;
+        _gps = null;
+        _fullTank = true;
+        _noteOpen = false;
+        _voucherError = null;
+        if (voucher != null) _fillId = _fuelRepo.fillsRef.doc().id;
       });
+      _manualKmController.clear();
+      _fillNoteController.clear();
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Fuel entry submitted successfully!')),
         );
+      }
+
+      // (ii)+(iii) Voucher record — separate, best effort, after the entry.
+      if (voucher != null && fillTruck != null && fuelUser != null) {
+        await _linkVoucherFill(
+          entryRef: docRef,
+          fillId: fillId,
+          voucher: voucher,
+          truck: fillTruck,
+          liters: liters,
+          amount: amount,
+          fullTank: fillFullTank,
+          kmAtFill: fillKm,
+          kmSource: useManualKm ? 'manual' : 'gps',
+          kmStale: fillKmStale,
+          filledAt: fillAt,
+          note: fillNote,
+          user: fuelUser,
+        );
+        await _loadVoucherSection(); // fresh balances for the next entry
       }
     } catch (e) {
       setState(() => _isSubmitting = false);
@@ -21344,6 +21781,133 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
         );
       }
     }
+  }
+
+  Widget _voucherSection() {
+    final v = _voucher;
+    final amount = double.tryParse(_amountController.text.trim());
+    final bal = v == null ? null : _voucherSums[v.id]?.balance;
+    return Padding(
+      key: const ValueKey('fuel-entry-voucher-section'),
+      padding: const EdgeInsets.only(top: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Fuel voucher (optional)', style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 6),
+          FuelVoucherChoiceChips(
+            vouchers: _vouchers,
+            sums: _voucherSums,
+            selectedId: _voucherId,
+            onSelected: _selectVoucher,
+          ),
+          if (bal != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                'Balance ${formatRs(bal)}${amount == null ? '' : ' · Balance after: ${formatRs(bal - amount)}'}',
+                key: const ValueKey('fuel-entry-balance'),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: amount != null && bal - amount < -kMoneyEpsilon ? Colors.red : Colors.black54,
+                ),
+              ),
+            ),
+          if (_voucherError != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(_voucherError!,
+                  key: const ValueKey('fuel-entry-voucher-error'),
+                  style: const TextStyle(color: Colors.red, fontSize: 12)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  // Shown instead of the free-text Truck Number while a voucher is chosen.
+  Widget _voucherTruckSection() {
+    final last = _lastFill;
+    final kmSince = (_gps != null && last?.kmAtFill != null) ? _gps!.km - last!.kmAtFill! : null;
+    return Column(
+      key: const ValueKey('fuel-entry-voucher-truck'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        OutlinedButton.icon(
+          key: const ValueKey('fuel-entry-truck-pick'),
+          onPressed: _trucks.isEmpty ? null : _pickTruck,
+          icon: const Icon(Icons.local_shipping),
+          label: Text(_pickedTruck == null ? 'Pick truck' : _truckNumberController.text),
+        ),
+        if (_pickedTruck != null) ...[
+          const SizedBox(height: 4),
+          Text(
+            last == null
+                ? 'Last fill: none (first fill)'
+                : 'Last fill: ${colomboYmd(last.filledAt)}, ${last.litres.toStringAsFixed(1)} L, ${formatKm(last.kmAtFill)}',
+            key: const ValueKey('fuel-entry-last-fill'),
+            style: const TextStyle(fontSize: 12, color: Colors.black54),
+          ),
+          if (_gpsLoading) const LinearProgressIndicator(minHeight: 2),
+          if (!_gpsLoading && _gps != null)
+            Text(
+              'GPS km now: ${formatKm(_gps!.km)}'
+              '${_gps!.fixTime == null ? '' : ' (${kmUpdatedAgoText(_gps!.fixTime, _now)})'}'
+              '${kmSince == null ? '' : ' · Km since last fill: ${kmSince.round()} km'}',
+              key: const ValueKey('fuel-entry-gps'),
+              style: const TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+          if (!_gpsLoading && _kmLoaded && _gpsStale) ...[
+            Container(
+              key: const ValueKey('fuel-entry-gps-notice'),
+              margin: const EdgeInsets.only(top: 4),
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(color: Colors.orange[50], borderRadius: BorderRadius.circular(6)),
+              child: Text(
+                _gps == null
+                    ? 'No km yet for this truck — enter the odometer km.'
+                    : 'GPS km stale — enter the odometer km, or leave empty to save the GPS value flagged.',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+            TextField(
+              key: const ValueKey('fuel-entry-manual-km'),
+              controller: _manualKmController,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(labelText: 'Odometer km (manual)', isDense: true),
+            ),
+          ],
+        ],
+        // Plain Row (not SwitchListTile): the form card has its own
+        // decorated background, which a ListTile must not sit on.
+        Row(
+          children: [
+            const Expanded(child: Text('Full tank', style: TextStyle(fontSize: 13))),
+            Switch(
+              key: const ValueKey('fuel-entry-full-tank'),
+              value: _fullTank,
+              onChanged: (v) => setState(() => _fullTank = v),
+            ),
+          ],
+        ),
+        _noteOpen
+            ? TextField(
+                key: const ValueKey('fuel-entry-fill-note'),
+                controller: _fillNoteController,
+                maxLength: kFuelFillNoteMax,
+                decoration: const InputDecoration(labelText: 'Voucher note (optional)', isDense: true),
+              )
+            : Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  key: const ValueKey('fuel-entry-note-toggle'),
+                  onPressed: () => setState(() => _noteOpen = true),
+                  icon: const Icon(Icons.notes, size: 16),
+                  label: const Text('Add note', style: TextStyle(fontSize: 12.5)),
+                ),
+              ),
+      ],
+    );
   }
 
   @override
@@ -21383,6 +21947,15 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                         ),
                       ),
                     ),
+                    // Fuel Vouchers (shown only with FUEL_VIEW).
+                    FuelVouchersEntry(
+                      builder: (context, open) => IconButton(
+                        key: const ValueKey('supervisor-fuel-vouchers'),
+                        tooltip: 'Fuel Vouchers',
+                        icon: const Icon(Icons.receipt_long, color: Colors.white),
+                        onPressed: open,
+                      ),
+                    ),
                     IconButton(
                       // Placeholder for now — a dedicated fuel history screen
                       // is a follow-up feature.
@@ -21416,7 +21989,7 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                             ),
                             const SizedBox(height: 8),
                             StreamBuilder<QuerySnapshot>(
-                              stream: FirebaseFirestore.instance
+                              stream: _db
                                   .collection('fuel_stations')
                                   .snapshots(),
                               builder: (context, snapshot) {
@@ -21431,6 +22004,9 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                                 final stations = snapshot.data!.docs;
                                 return DropdownButtonFormField<String>(
                                   initialValue: _selectedStationId,
+                                  // Long station names ellipsize instead of
+                                  // overflowing on narrow phones.
+                                  isExpanded: true,
                                   decoration: InputDecoration(
                                     prefixIcon: const Icon(
                                       Icons.local_gas_station,
@@ -21444,7 +22020,11 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                                         doc.data() as Map<String, dynamic>;
                                     return DropdownMenuItem<String>(
                                       value: doc.id,
-                                      child: Text(data['name'] ?? ''),
+                                      child: Text(
+                                        data['name'] ?? '',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
                                     );
                                   }).toList(),
                                   onChanged: (val) {
@@ -21461,7 +22041,16 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                                 );
                               },
                             ),
+                            AnimatedSize(
+                              duration: fuelDur(context, 250),
+                              curve: kFuelCurve,
+                              alignment: Alignment.topCenter,
+                              child: _voucherEnabled
+                                  ? _voucherSection()
+                                  : const SizedBox(width: double.infinity),
+                            ),
                             const SizedBox(height: 16),
+                            if (_voucher == null)
                             TextField(
                               controller: _truckNumberController,
                               textCapitalization: TextCapitalization.characters,
@@ -21473,7 +22062,9 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                                   borderRadius: BorderRadius.circular(12),
                                 ),
                               ),
-                            ),
+                            )
+                            else
+                              _voucherTruckSection(),
                             const SizedBox(height: 16),
                             TextField(
                               controller: _litersController,
@@ -21490,6 +22081,7 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                             TextField(
                               controller: _amountController,
                               keyboardType: TextInputType.number,
+                              onChanged: _voucherEnabled ? (_) => setState(() {}) : null,
                               decoration: InputDecoration(
                                 labelText: 'Amount (Rs.)',
                                 prefixIcon: const Icon(Icons.payments),
@@ -29740,11 +30332,17 @@ class GoogleSheetsService {
   // doPost's recordId lookup against the sheet's last column. Omit it (or
   // pass null) for rows that should always append, e.g. the End Day summary
   // row, which never corresponds 1:1 with a single existing Sheet row.
+  // Test seam only — null in production (rows go to the Apps Script).
+  @visibleForTesting
+  static Future<void> Function(String sheetName, List<dynamic> row, String? recordId)? sendRowOverride;
+
   static Future<void> sendRow({
     required String sheetName,
     required List<dynamic> row,
     String? recordId,
   }) async {
+    final override = sendRowOverride;
+    if (override != null) return override(sheetName, row, recordId);
     try {
       // Record ID is appended as the row's actual last column (visible in
       // the sheet, hideable manually there) — existing columns are
@@ -30893,6 +31491,97 @@ String formatVehicleKmCacheAge(DateTime? at) {
     return '$hh:$mm';
   }
   return '${at.year}-${at.month.toString().padLeft(2, '0')}-${at.day.toString().padLeft(2, '0')} $hh:$mm';
+}
+
+// ---- Cheap km cache writer (fuel screens read vehicle_km_cache only) ----
+// Called where the app ALREADY has fresh Traccar /api/positions data (Live
+// Tracking's 15 s refresh) — never adds Traccar polling. Per truck: at most
+// one write per 5 min per client; only if km >= the cached km (never
+// decreases) and it grew >= 1.0 km or the cached value is older than 10
+// min (shouldWriteKmCache). One batch per refresh. Silent for the UI:
+// failures only bump [failures] / [lastError] (and a permission-denied
+// pauses writes via VehicleKmCache's existing back-off).
+class TraccarKmCacheWriter {
+  TraccarKmCacheWriter._();
+  static final Map<String, DateTime> _lastWriteAt = {};
+  static final Map<String, double> _lastWrittenKm = {};
+  static final ValueNotifier<int> failures = ValueNotifier(0);
+  static String? lastError;
+
+  @visibleForTesting
+  static void reset() {
+    _lastWriteAt.clear();
+    _lastWrittenKm.clear();
+    failures.value = 0;
+    lastError = null;
+  }
+
+  // [readings]: truck number -> (km from totalDistance, gpsDeviceId).
+  // Returns how many docs were written.
+  static Future<int> write(
+    Map<String, ({double km, String gpsDeviceId})> readings, {
+    FirebaseFirestore? db,
+    String? uid,
+    DateTime? now,
+  }) async {
+    if (readings.isEmpty || VehicleKmCache.writeDenied) return 0;
+    final t = now ?? DateTime.now();
+    final due = readings.entries.where((e) {
+      final last = _lastWriteAt[normalizeVehicleKmCacheId(e.key)];
+      return last == null || t.difference(last) >= kKmCacheClientMinInterval;
+    }).toList();
+    if (due.isEmpty) return 0;
+    final firestore = db ?? FirebaseFirestore.instance;
+    try {
+      // The fleet-wide cache read (5 min TTL, shared with fleet screens).
+      final cached = {
+        for (final e in (await VehicleKmCache.allCached(db: db)).values)
+          normalizeVehicleKmCacheId(e.vehicleNumber): e,
+      };
+      final batch = firestore.batch();
+      final written = <String, double>{};
+      for (final e in due) {
+        final id = normalizeVehicleKmCacheId(e.key);
+        final c = cached[id];
+        final mine = _lastWrittenKm[id];
+        final cachedKm = c == null ? mine : (mine == null ? c.km : max(c.km, mine));
+        if (!shouldWriteKmCache(
+          newKm: e.value.km,
+          cachedKm: cachedKm,
+          cachedAt: c?.updatedAt,
+          lastClientWriteAt: _lastWriteAt[id],
+          now: t,
+        )) {
+          continue;
+        }
+        batch.set(firestore.collection(kVehicleKmCacheCollection).doc(id), {
+          'vehicleNumber': e.key,
+          'km': e.value.km,
+          'source': 'traccar',
+          'gpsDeviceId': e.value.gpsDeviceId,
+          'updatedAt': FieldValue.serverTimestamp(),
+          'updatedBy': uid ?? FirebaseAuth.instance.currentUser?.uid,
+        }, SetOptions(merge: true));
+        written[id] = e.value.km;
+      }
+      if (written.isEmpty) return 0;
+      await batch.commit();
+      written.forEach((id, km) {
+        _lastWriteAt[id] = t;
+        _lastWrittenKm[id] = km;
+      });
+      return written.length;
+    } catch (e) {
+      failures.value = failures.value + 1;
+      lastError = '$e';
+      if (VehicleKmCache.isPermissionDenied(e)) {
+        VehicleKmCache.noteDenied('write', e);
+      } else {
+        debugPrint('TraccarKmCacheWriter: write failed: $e');
+      }
+      return 0;
+    }
+  }
 }
 
 // Single-doc read of vehicle_km_cache/{normalizeVehicleKmCacheId(vehicleNumber)}.
@@ -43289,6 +43978,12 @@ class TruckRepairAccessScreen extends StatefulWidget {
   // granter's own repairPermissions here.
   final Set<String>? allowedKeys;
   final FirebaseFirestore? firestoreOverride;
+  // The target user's doc. When given (and allowedKeys is null, i.e. an
+  // admin / owner is editing), a FUEL VOUCHERS section is shown; it is
+  // only written (users/{uid}.fuelPermissions) if changed here.
+  final Map<String, dynamic>? targetUserData;
+  // Test seam — production uses FirebaseAuth's current user as the actor.
+  final String? currentUidOverride;
   const TruckRepairAccessScreen({
     super.key,
     required this.userId,
@@ -43296,6 +43991,8 @@ class TruckRepairAccessScreen extends StatefulWidget {
     required this.initialPermissions,
     this.allowedKeys,
     this.firestoreOverride,
+    this.targetUserData,
+    this.currentUidOverride,
   });
 
   @override
@@ -43306,12 +44003,62 @@ class _TruckRepairAccessScreenState extends State<TruckRepairAccessScreen> {
   FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
   final _editorKey = GlobalKey<RepairPermissionsEditorState>();
   bool _saving = false;
+  // Fuel group (admin / owner editing only — allowedKeys == null). The
+  // target's ticked list; admin / owner targets always have all three.
+  late final Set<String> _fuelBefore = effectiveFuelPerms(widget.targetUserData);
+  late Set<String> _fuel = {..._fuelBefore};
+
+  bool get _showFuel => widget.targetUserData != null && widget.allowedKeys == null;
+  bool get _targetIsFuelAdmin => isFuelAdminRole(widget.targetUserData?['role'] as String?);
+  bool get _fuelChanged =>
+      _showFuel && !_targetIsFuelAdmin && (_fuel.length != _fuelBefore.length || !_fuel.containsAll(_fuelBefore));
+
+  Future<({String uid, String name})> _actor() async {
+    final uid = widget.currentUidOverride ?? FirebaseAuth.instance.currentUser?.uid ?? '';
+    var name = '';
+    try {
+      name = ((await _db.collection('users').doc(uid).get()).data()?['name'] ?? '').toString();
+    } catch (_) {}
+    return (uid: uid, name: name);
+  }
 
   Future<void> _save() async {
     setState(() => _saving = true);
     try {
       final selected = _editorKey.currentState?.selected.toList() ?? <String>[];
-      await _db.collection('users').doc(widget.userId).update({'repairPermissions': selected});
+      final fuelChanged = _fuelChanged;
+      final actor = fuelChanged ? await _actor() : null;
+      await _db.collection('users').doc(widget.userId).update({
+        'repairPermissions': selected,
+        if (fuelChanged) ...{
+          'fuelPermissions': kAllFuelPerms.where(_fuel.contains).toList(),
+          'fuelPermissionsUpdatedByUid': actor!.uid,
+          'fuelPermissionsUpdatedByName': actor.name,
+          'fuelPermissionsUpdatedAt': FieldValue.serverTimestamp(),
+        },
+      });
+      if (fuelChanged) {
+        // users/{uid}/events — same entry shape as every other audit trail
+        // (_writeRepairEvent). Best effort: the permission is already saved.
+        try {
+          await _writeRepairEvent(
+            collection: 'users',
+            docId: widget.userId,
+            action: 'FUEL_PERMISSIONS_CHANGED',
+            summary: 'Fuel access: ${describeFuelPerms(_fuelBefore)} -> ${describeFuelPerms(_fuel)}',
+            actorUid: actor!.uid,
+            actorName: actor.name,
+            db: _db,
+          );
+        } catch (e) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              key: const ValueKey('fuel-perm-audit-warning'),
+              content: Text('Saved, but the audit entry failed: ${e is FirebaseException ? e.code : e}'),
+            ));
+          }
+        }
+      }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('Truck Repair access saved.')),
@@ -43338,7 +44085,7 @@ class _TruckRepairAccessScreenState extends State<TruckRepairAccessScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('Truck Repair Access — ${widget.userName}'),
+        title: Text('User Access — ${widget.userName}'),
         backgroundColor: Colors.blue[800],
       ),
       body: SingleChildScrollView(
@@ -43351,6 +44098,33 @@ class _TruckRepairAccessScreenState extends State<TruckRepairAccessScreen> {
               initialPermissions: widget.initialPermissions,
               allowedKeys: widget.allowedKeys,
             ),
+            if (_showFuel) ...[
+              Padding(
+                padding: const EdgeInsets.only(top: 12, bottom: 2),
+                child: Text(
+                  'FUEL',
+                  key: const ValueKey('fuel-perm-group'),
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Colors.grey[600]),
+                ),
+              ),
+              if (_targetIsFuelAdmin)
+                const Text('Admin / owner always have full fuel access.',
+                    key: ValueKey('fuel-perm-admin-note'), style: TextStyle(fontSize: 12, color: Colors.black54)),
+              for (final key in kAllFuelPerms)
+                Builder(builder: (context) {
+                  final locked = _targetIsFuelAdmin || (key == kPermFuelView && fuelViewLocked(_fuel));
+                  return CheckboxListTile(
+                    key: ValueKey('fuel-perm-$key'),
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: Text(kFuelPermLabels[key]!),
+                    secondary: locked ? const Icon(Icons.lock_outline, size: 16, color: Colors.grey) : null,
+                    value: _targetIsFuelAdmin || _fuel.contains(key),
+                    onChanged: locked ? null : (v) => setState(() => _fuel = toggleFuelPerm(_fuel, key, v == true)),
+                  );
+                }),
+            ],
             const SizedBox(height: 16),
             SizedBox(
               width: double.infinity,
@@ -69771,6 +70545,20 @@ class _LiveTrackingScreenState extends State<LiveTrackingScreen>
         for (final e in trackedVehicles.entries)
           if (e.value.type == LiveVehicleType.truck) e.key: e.value.number,
       };
+      // Keep vehicle_km_cache fresh from the positions this tick ALREADY
+      // fetched (fuel screens read km from Firestore only). Throttled,
+      // fire-and-forget, never blocks the map.
+      unawaited(TraccarKmCacheWriter.write({
+        for (final p in positions)
+          if (p['deviceId'] is int &&
+              uniqueIdByDeviceId[p['deviceId']] != null &&
+              truckNumberByGpsId[uniqueIdByDeviceId[p['deviceId']]] != null &&
+              totalDistanceKmFromPositions(positions, p['deviceId'] as int) != null)
+            truckNumberByGpsId[uniqueIdByDeviceId[p['deviceId']]]!: (
+              km: totalDistanceKmFromPositions(positions, p['deviceId'] as int)!,
+              gpsDeviceId: uniqueIdByDeviceId[p['deviceId']]!,
+            ),
+      }));
 
       // Active-load bill numbers, by truck — same isCompleted == false
       // lookup _onTruckTapped uses for a single truck, but fetched once for

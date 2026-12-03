@@ -265,11 +265,13 @@ class _DataTableViewState<T> extends State<DataTableView<T>> {
     );
   }
 
+  static const double _pagerHeight = 44;
+
   Widget _pager(int total, int pageCount) {
     final start = total == 0 ? 0 : _page * widget.pageSize + 1;
     final end = ((_page + 1) * widget.pageSize).clamp(0, total);
     return Container(
-      height: 44,
+      height: _pagerHeight,
       padding: const EdgeInsets.symmetric(horizontal: AppSpacing.sm),
       decoration: const BoxDecoration(
         color: AppColors.card,
@@ -403,7 +405,7 @@ class _DataTableViewState<T> extends State<DataTableView<T>> {
           ),
         );
 
-        return Container(
+        final table = Container(
           decoration: BoxDecoration(
             color: AppColors.card,
             border: Border.all(color: AppColors.border),
@@ -418,6 +420,18 @@ class _DataTableViewState<T> extends State<DataTableView<T>> {
             ],
           ),
         );
+        // Very short parent (e.g. a small browser window): header + pager
+        // + two rows don't fit, which used to overflow the Column. Only
+        // then, render the table at that minimum height inside a vertical
+        // scroll view; every normal-height layout is unchanged.
+        final minHeight = widget.headerHeight + _pagerHeight + widget.rowHeight * 2;
+        if (constraints.maxHeight.isFinite && constraints.maxHeight < minHeight) {
+          return SingleChildScrollView(
+            key: const ValueKey('dtv-short-scroll'),
+            child: SizedBox(height: minHeight, child: table),
+          );
+        }
+        return table;
       },
     );
   }

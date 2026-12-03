@@ -76,6 +76,14 @@
         { "fieldPath": "vehicleNumber", "order": "ASCENDING" },
         { "fieldPath": "reportedAt", "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "fuel_fills",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "vehicleId", "order": "ASCENDING" },
+        { "fieldPath": "filledAt", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": [
