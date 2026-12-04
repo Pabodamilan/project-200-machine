@@ -84,6 +84,14 @@
         { "fieldPath": "vehicleId", "order": "ASCENDING" },
         { "fieldPath": "filledAt", "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "service_records",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "vehicleNumber", "order": "ASCENDING" },
+        { "fieldPath": "serviceDate", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": [

@@ -88,7 +88,8 @@ void main() {
     Future<Map<String, dynamic>?> doc(FirebaseFirestore db, String id) async =>
         (await db.collection(kVehicleKmCacheCollection).doc(id).get()).data();
 
-    test('one batch; >= 1 km writes, small change skipped, never decreases, 5-min per-truck throttle', () async {
+    test('one transaction; meter >= 0.5 km writes, small change skipped, never decreases, 5-min per-truck throttle',
+        () async {
       final db = FakeFirebaseFirestore();
       final t0 = DateTime.now();
       await db.collection(kVehicleKmCacheCollection).doc('WP-1111').set({
@@ -103,13 +104,17 @@ void main() {
       });
 
       var n = await TraccarKmCacheWriter.write({
-        'WP-1111': (km: 1000.4, gpsDeviceId: '9'), // < 1 km, fresh -> skip
-        'WP-2222': (km: 480.0, gpsDeviceId: '8'), // lower -> never
+        'WP-1111': (km: 1000.4, gpsDeviceId: '9'), // < 0.5 km, fresh -> skip
+        'WP-2222': (km: 480.0, gpsDeviceId: '8'), // total dropped -> meter kept, offset written
         'WP-3333': (km: 42.0, gpsDeviceId: '7'), // no cache -> write
       }, db: db, uid: 'u1', now: t0);
-      expect(n, 1);
+      expect(n, 2);
       expect((await doc(db, 'WP-1111'))!['km'], 1000.0);
-      expect((await doc(db, 'WP-2222'))!['km'], 500.0);
+      final w2 = (await doc(db, 'WP-2222'))!;
+      expect(w2['km'], 500.0);
+      expect(w2['meterKm'], 500.0);
+      expect(w2['offsetKm'], 20.0);
+      expect(w2['traccarTotalKm'], 480.0);
       final w3 = (await doc(db, 'WP-3333'))!;
       expect(w3['km'], 42.0);
       expect(w3['source'], 'traccar');
@@ -128,10 +133,11 @@ void main() {
       n = await TraccarKmCacheWriter.write({'WP-1111': (km: 1010.0, gpsDeviceId: '9')},
           db: db, uid: 'u1', now: t0.add(const Duration(minutes: 6)));
       expect(n, 1);
+      // A lower total later never lowers the meter (only the offset moves).
       n = await TraccarKmCacheWriter.write({'WP-1111': (km: 1005.0, gpsDeviceId: '9')},
           db: db, uid: 'u1', now: t0.add(const Duration(minutes: 20)));
-      expect(n, 0);
       expect((await doc(db, 'WP-1111'))!['km'], 1010.0);
+      expect((await doc(db, 'WP-1111'))!['offsetKm'], 5.0);
       expect(TraccarKmCacheWriter.failures.value, 0);
       expect(traccarCalls, 0);
     });

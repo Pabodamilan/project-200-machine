@@ -613,8 +613,9 @@ class TruckKmReading {
 }
 
 // vehicle_km_cache/{id} data -> reading; null when there is no usable km.
+// The Vehicle Meter (meterKm); docs written before the meter: km.
 TruckKmReading? truckKmFromCacheDoc(Map<String, dynamic>? d) {
-  final km = (d?['km'] as num?)?.toDouble();
+  final km = (d?['meterKm'] as num?)?.toDouble() ?? (d?['km'] as num?)?.toDouble();
   if (d == null || km == null || km <= 0) return null;
   return TruckKmReading(
     km,

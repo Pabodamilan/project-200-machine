@@ -666,9 +666,9 @@ void main() {
   );
 
   test(
-    'vehicle_km_cache write-through: a new reading more than 5km LOWER than '
-    'the cached one is treated as a possible device swap and the write is '
-    'skipped',
+    'vehicle_km_cache write-through (Vehicle Meter): a Traccar total LOWER '
+    'than the meter never lowers it — the offset moves and the km shown is '
+    'the meter',
     () async {
       final firestore = FakeFirebaseFirestore();
       await firestore.collection('trucks').doc('t1').set({
@@ -693,13 +693,15 @@ void main() {
 
       final best = await fetchBestKnownKm('WP-1111', db: firestore, forceRefresh: true);
 
-      // The live reading is still shown honestly (never faked)...
-      expect(best.km, 9990.0);
+      // The live total is expressed on the meter: never below it.
+      expect(best.km, 10000.0);
       expect(best.source, 'live GPS reading');
-      // ...but the persisted cache keeps its older, higher value rather
-      // than silently moving backwards.
+      // The meter keeps its value; the offset absorbs the drop so later
+      // totals continue from 10000.
       final doc = await firestore.collection(kVehicleKmCacheCollection).doc('WP-1111').get();
       expect(doc.data()!['km'], 10000.0);
+      expect(doc.data()!['meterKm'], 10000.0);
+      expect(doc.data()!['offsetKm'], 10.0);
       VehicleKmCache.reset();
     },
   );

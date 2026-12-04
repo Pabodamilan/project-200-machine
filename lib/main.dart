@@ -67,8 +67,11 @@ import 'fuel_logic.dart'
     show kAllFuelPerms, kPermFuelView, kFuelPermLabels, effectiveFuelPerms, toggleFuelPerm,
         fuelViewLocked, isFuelAdminRole, describeFuelPerms, hasFuelPerm, FuelVoucher, VoucherSummary,
         FuelFill, GpsKmReading, isGpsKmStale, formatRs, formatKm, kMoneyEpsilon, kFuelFillNoteMax, colomboYmd,
-        kmUpdatedAgoText, shouldWriteKmCache, kKmCacheClientMinInterval;
+        kmUpdatedAgoText;
 import 'widgets/table_export.dart';
+import 'service_details.dart' show ServiceDetailsScreen;
+import 'vehicle_meter_logic.dart';
+import 'vehicle_meter_widgets.dart' show VehicleMeterCluster, offerRaiseVehicleMeter;
 
 // Forces every keystroke to uppercase, cursor position preserved — applied
 // via `inputFormatters` (not `onChanged`, which only reacts after Flutter's
@@ -7186,6 +7189,21 @@ class _ManagementDashboardState extends State<ManagementDashboard> {
             ),
             const SizedBox(height: 12),
             _WebStaggeredFadeIn(
+              index: 9,
+              child: DashboardMenuCard(
+                key: const ValueKey('dashboard-service-details'),
+                icon: Icons.table_chart_outlined,
+                title: 'Service Details',
+                subtitle: 'Every service record — table, per truck, export',
+                color: Colors.indigo,
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const ServiceDetailsScreen()),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            _WebStaggeredFadeIn(
               index: 10,
               child: DashboardMenuCard(
                 icon: Icons.water_drop,
@@ -7323,6 +7341,14 @@ class _ManagementDashboardState extends State<ManagementDashboard> {
                     onTap: () => Navigator.push(
                       context,
                       FadeSlideRoute(page: const ServiceOverviewScreen()),
+                    ),
+                  ),
+                  WebSidebarItem(
+                    icon: Icons.table_chart_outlined,
+                    label: 'Service Details',
+                    onTap: () => Navigator.push(
+                      context,
+                      FadeSlideRoute(page: const ServiceDetailsScreen()),
                     ),
                   ),
                   WebSidebarItem(
@@ -31458,15 +31484,48 @@ String normalizeVehicleKmCacheId(String vehicleNumber) =>
 // GarageService._fetchCurrentTotalKm).
 class VehicleKmCacheEntry {
   final String vehicleNumber;
+  // The Vehicle Meter (meterKm; old docs: km) — see vehicle_meter_logic.dart.
   final double km;
   final DateTime? updatedAt;
   final String? gpsDeviceId;
+  final double? traccarTotalKm;
+  final double? offsetKm;
+  final String source;
   const VehicleKmCacheEntry({
     required this.vehicleNumber,
     required this.km,
     this.updatedAt,
     this.gpsDeviceId,
+    this.traccarTotalKm,
+    this.offsetKm,
+    this.source = kMeterSourceTraccar,
   });
+
+  static VehicleKmCacheEntry? fromDoc(Map<String, dynamic>? data, {String vehicleNumber = ''}) {
+    final ts = data?['updatedAt'];
+    final m = VehicleMeter.fromMap(data,
+        updatedAt: ts is Timestamp ? ts.toDate() : null, vehicleNumber: vehicleNumber);
+    if (m == null) return null;
+    return VehicleKmCacheEntry(
+      vehicleNumber: m.vehicleNumber,
+      km: m.meterKm,
+      updatedAt: m.updatedAt,
+      gpsDeviceId: m.gpsDeviceId,
+      traccarTotalKm: m.traccarTotalKm,
+      offsetKm: m.offsetKm,
+      source: m.source,
+    );
+  }
+
+  VehicleMeter get meter => VehicleMeter(
+        vehicleNumber: vehicleNumber,
+        meterKm: km,
+        traccarTotalKm: traccarTotalKm,
+        offsetKm: offsetKm,
+        updatedAt: updatedAt,
+        source: source,
+        gpsDeviceId: gpsDeviceId,
+      );
 
   // UI label threshold ("mark entries older than 24h as stale, but still
   // use them") — distinct from VehicleKmCache's own 30-minute
@@ -31493,30 +31552,31 @@ String formatVehicleKmCacheAge(DateTime? at) {
   return '${at.year}-${at.month.toString().padLeft(2, '0')}-${at.day.toString().padLeft(2, '0')} $hh:$mm';
 }
 
-// ---- Cheap km cache writer (fuel screens read vehicle_km_cache only) ----
-// Called where the app ALREADY has fresh Traccar /api/positions data (Live
-// Tracking's 15 s refresh) — never adds Traccar polling. Per truck: at most
-// one write per 5 min per client; only if km >= the cached km (never
-// decreases) and it grew >= 1.0 km or the cached value is older than 10
-// min (shouldWriteKmCache). One batch per refresh. Silent for the UI:
-// failures only bump [failures] / [lastError] (and a permission-denied
-// pauses writes via VehicleKmCache's existing back-off).
+// ---- Vehicle Meter writer (in-app fallback; the collector is primary) ----
+// Called where the app ALREADY has a fresh Traccar total (Live Tracking's
+// 15 s /api/positions refresh, and a per-truck km fetch via
+// VehicleKmCache._writeThrough) — never adds Traccar polling. One
+// transaction per call: each doc is read inside it, then
+// applyTraccarTotal moves the meter (never down — a dropped total moves
+// offsetKm instead) and shouldWriteMeter decides (>= 0.5 km, offset
+// changed, or 10-min heartbeat). Per truck at most one write per 5 min
+// per client. Silent for the UI: failures only bump [failures] /
+// [lastError] (a permission-denied pauses writes via VehicleKmCache's
+// existing back-off).
 class TraccarKmCacheWriter {
   TraccarKmCacheWriter._();
   static final Map<String, DateTime> _lastWriteAt = {};
-  static final Map<String, double> _lastWrittenKm = {};
   static final ValueNotifier<int> failures = ValueNotifier(0);
   static String? lastError;
 
   @visibleForTesting
   static void reset() {
     _lastWriteAt.clear();
-    _lastWrittenKm.clear();
     failures.value = 0;
     lastError = null;
   }
 
-  // [readings]: truck number -> (km from totalDistance, gpsDeviceId).
+  // [readings]: truck number -> (Traccar total km, gpsDeviceId).
   // Returns how many docs were written.
   static Future<int> write(
     Map<String, ({double km, String gpsDeviceId})> readings, {
@@ -31526,50 +31586,45 @@ class TraccarKmCacheWriter {
   }) async {
     if (readings.isEmpty || VehicleKmCache.writeDenied) return 0;
     final t = now ?? DateTime.now();
-    final due = readings.entries.where((e) {
-      final last = _lastWriteAt[normalizeVehicleKmCacheId(e.key)];
-      return last == null || t.difference(last) >= kKmCacheClientMinInterval;
-    }).toList();
+    final due = readings.entries
+        .where((e) => e.value.km > 0 && clientMayWriteMeter(_lastWriteAt[normalizeVehicleKmCacheId(e.key)], t))
+        .toList();
     if (due.isEmpty) return 0;
     final firestore = db ?? FirebaseFirestore.instance;
+    final by = uid ?? FirebaseAuth.instance.currentUser?.uid;
     try {
-      // The fleet-wide cache read (5 min TTL, shared with fleet screens).
-      final cached = {
-        for (final e in (await VehicleKmCache.allCached(db: db)).values)
-          normalizeVehicleKmCacheId(e.vehicleNumber): e,
-      };
-      final batch = firestore.batch();
-      final written = <String, double>{};
-      for (final e in due) {
-        final id = normalizeVehicleKmCacheId(e.key);
-        final c = cached[id];
-        final mine = _lastWrittenKm[id];
-        final cachedKm = c == null ? mine : (mine == null ? c.km : max(c.km, mine));
-        if (!shouldWriteKmCache(
-          newKm: e.value.km,
-          cachedKm: cachedKm,
-          cachedAt: c?.updatedAt,
-          lastClientWriteAt: _lastWriteAt[id],
-          now: t,
-        )) {
-          continue;
+      final written = await firestore.runTransaction<List<String>>((tx) async {
+        final refs = [
+          for (final e in due) firestore.collection(kVehicleKmCacheCollection).doc(normalizeVehicleKmCacheId(e.key)),
+        ];
+        final snaps = <DocumentSnapshot<Map<String, dynamic>>>[];
+        for (final r in refs) {
+          snaps.add(await tx.get(r));
         }
-        batch.set(firestore.collection(kVehicleKmCacheCollection).doc(id), {
-          'vehicleNumber': e.key,
-          'km': e.value.km,
-          'source': 'traccar',
-          'gpsDeviceId': e.value.gpsDeviceId,
-          'updatedAt': FieldValue.serverTimestamp(),
-          'updatedBy': uid ?? FirebaseAuth.instance.currentUser?.uid,
-        }, SetOptions(merge: true));
-        written[id] = e.value.km;
-      }
-      if (written.isEmpty) return 0;
-      await batch.commit();
-      written.forEach((id, km) {
-        _lastWriteAt[id] = t;
-        _lastWrittenKm[id] = km;
+        final ids = <String>[];
+        for (var i = 0; i < due.length; i++) {
+          final data = snaps[i].data();
+          final ts = data?['updatedAt'];
+          final stored = VehicleMeter.fromMap(data,
+              updatedAt: ts is Timestamp ? ts.toDate() : null, vehicleNumber: due[i].key);
+          final u = applyTraccarTotal(stored, due[i].value.km, gpsDeviceId: due[i].value.gpsDeviceId);
+          if (u == null || !shouldWriteMeter(update: u, stored: stored, now: t)) continue;
+          tx.set(
+            refs[i],
+            {
+              ...meterTraccarFields(vehicleNumber: due[i].key, update: u, gpsDeviceId: due[i].value.gpsDeviceId),
+              'updatedAt': FieldValue.serverTimestamp(),
+              'updatedBy': by,
+            },
+            SetOptions(merge: true),
+          );
+          ids.add(refs[i].id);
+        }
+        return ids;
       });
+      for (final id in written) {
+        _lastWriteAt[id] = t;
+      }
       return written.length;
     } catch (e) {
       failures.value = failures.value + 1;
@@ -31597,17 +31652,7 @@ Future<VehicleKmCacheEntry?> readVehicleKmCache(String vehicleNumber, {FirebaseF
         .collection(kVehicleKmCacheCollection)
         .doc(normalizeVehicleKmCacheId(vehicleNumber))
         .get();
-    final data = doc.data();
-    if (data == null) return null;
-    final km = (data['km'] as num?)?.toDouble();
-    if (km == null) return null;
-    final ts = data['updatedAt'];
-    return VehicleKmCacheEntry(
-      vehicleNumber: (data['vehicleNumber'] ?? vehicleNumber).toString(),
-      km: km,
-      updatedAt: ts is Timestamp ? ts.toDate() : null,
-      gpsDeviceId: data['gpsDeviceId'] as String?,
-    );
+    return VehicleKmCacheEntry.fromDoc(doc.data(), vehicleNumber: vehicleNumber);
   } catch (e) {
     if (VehicleKmCache.isPermissionDenied(e)) {
       VehicleKmCache.noteDenied('read', e);
@@ -31918,7 +31963,9 @@ class VehicleKmCache {
   }) async {
     final cached = await readVehicleKmCache(vehicleNumber, db: db);
     if (cached != null && cached.updatedAt != null) {
-      return (km: cached.km, at: cached.updatedAt!);
+      // The summary adds Traccar distance on top of this, so it must be
+      // the RAW Traccar total, not the meter (meter = total + offset).
+      return (km: cached.traccarTotalKm ?? cached.km, at: cached.updatedAt!);
     }
     try {
       final snap = await (db ?? FirebaseFirestore.instance)
@@ -31944,14 +31991,10 @@ class VehicleKmCache {
     return null;
   }
 
-  // Throttled, swap-protected, best-effort write to vehicle_km_cache. Only
-  // called after a Traccar fetch actually SUCCEEDED (see currentTotalKm
-  // above) — never on failure/timeout, never a 0/unknown value. Writes
-  // when: no doc exists yet, OR the new reading differs from the cached one
-  // by >= 1 km, OR the cached doc is older than 30 minutes. A new reading
-  // LOWER than the cached one by more than 5 km is treated as a possible
-  // GPS device swap: the write is skipped (the cached value is kept) and
-  // logged, rather than silently moving the vehicle's km backwards.
+  // Best-effort Vehicle Meter update after a Traccar fetch actually
+  // SUCCEEDED (see currentTotalKm) — never on failure, never 0. Same
+  // writer / policy as Live Tracking (TraccarKmCacheWriter): the meter only
+  // goes up; a dropped total (restore / device swap) moves the offset.
   static Future<void> _writeThrough({
     required String vehicleNumber,
     required double km,
@@ -31959,51 +32002,12 @@ class VehicleKmCache {
     FirebaseFirestore? db,
     String? uidOverride,
   }) async {
-    if (km <= 0) return;
-    if (writeDenied) return;
-    try {
-      final firestore = db ?? FirebaseFirestore.instance;
-      final ref = firestore
-          .collection(kVehicleKmCacheCollection)
-          .doc(normalizeVehicleKmCacheId(vehicleNumber));
-      final snap = await ref.get();
-      final data = snap.data();
-      if (data != null) {
-        final cachedKm = (data['km'] as num?)?.toDouble();
-        if (cachedKm != null) {
-          final drop = cachedKm - km;
-          if (drop > 5) {
-            debugPrint(
-              'VehicleKmCache: $vehicleNumber reading dropped by '
-              '${drop.toStringAsFixed(0)}km (cached $cachedKm -> new $km) — '
-              'possible GPS device swap, keeping cached value',
-            );
-            return;
-          }
-          final ts = data['updatedAt'];
-          final updatedAt = ts is Timestamp ? ts.toDate() : null;
-          final stale = updatedAt == null ||
-              DateTime.now().difference(updatedAt) >= const Duration(minutes: 30);
-          final delta = (km - cachedKm).abs();
-          if (delta < 1 && !stale) return; // throttled — nothing meaningful changed
-        }
-      }
-      final uid = uidOverride ?? FirebaseAuth.instance.currentUser?.uid;
-      await ref.set({
-        'vehicleNumber': vehicleNumber,
-        'km': km,
-        'source': 'traccar',
-        'gpsDeviceId': gpsDeviceId,
-        'updatedAt': FieldValue.serverTimestamp(),
-        'updatedBy': uid,
-      });
-    } catch (e) {
-      if (isPermissionDenied(e)) {
-        noteDenied('write', e);
-      } else {
-        debugPrint('VehicleKmCache: write-through failed for $vehicleNumber: $e');
-      }
-    }
+    if (km <= 0 || writeDenied) return;
+    await TraccarKmCacheWriter.write(
+      {vehicleNumber: (km: km, gpsDeviceId: gpsDeviceId)},
+      db: db,
+      uid: uidOverride,
+    );
   }
 
   // The whole vehicle_km_cache collection, one query, cached for bulkTtl —
@@ -32024,17 +32028,9 @@ class VehicleKmCache {
         (db ?? FirebaseFirestore.instance).collection(kVehicleKmCacheCollection).get().then((snap) {
       final map = <String, VehicleKmCacheEntry>{};
       for (final doc in snap.docs) {
-        final data = doc.data();
-        final km = (data['km'] as num?)?.toDouble();
-        final vehicleNumber = (data['vehicleNumber'] ?? '').toString();
-        if (km == null || vehicleNumber.isEmpty) continue;
-        final ts = data['updatedAt'];
-        map[vehicleNumber] = VehicleKmCacheEntry(
-          vehicleNumber: vehicleNumber,
-          km: km,
-          updatedAt: ts is Timestamp ? ts.toDate() : null,
-          gpsDeviceId: data['gpsDeviceId'] as String?,
-        );
+        final entry = VehicleKmCacheEntry.fromDoc(doc.data());
+        if (entry == null || entry.vehicleNumber.isEmpty) continue;
+        map[entry.vehicleNumber] = entry;
       }
       _bulk = map;
       _bulkAt = DateTime.now();
@@ -32082,6 +32078,7 @@ class VehicleKmCache {
     TraccarService.fetchDistanceSummaryOverride = null;
     TraccarService.fetchDevicesOverride = null;
     TraccarService.fetchPositionsOverride = null;
+    TraccarKmCacheWriter.reset();
   }
 }
 
@@ -32143,6 +32140,11 @@ class GarageService {
   static const double defaultServiceIntervalKm = 5000;
   // Notifications tab / GarageNotificationService warning threshold.
   static const double lowKmWarningThreshold = 50;
+
+  // Live /api/positions with this account (the Vehicle Meter cluster's
+  // 15 s speed refresh, only while that screen is open and visible).
+  static Future<List<Map<String, dynamic>>> fetchLivePositions() =>
+      TraccarService.fetchPositions(username: _traccarUsername, password: _traccarPassword);
 
   // Company trucks (isCompanyTruck == true) with a GPS device assigned —
   // the only trucks eligible for KM-based service tracking. gpsDeviceId is
@@ -33127,6 +33129,16 @@ class _GarageVehicleDetailBody extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          // Vehicle Meter cluster (odometer + live speed) and the truck's
+          // next services, due on that meter.
+          if (!status.isBike) ...[
+            VehicleMeterCluster(
+              key: ValueKey('garage-meter-${status.vehicleNumber}'),
+              vehicleNumber: status.vehicleNumber,
+              traccarDeviceId: status.deviceId,
+            ),
+            const SizedBox(height: 14),
+          ],
           Card(
             elevation: 2,
             shape: RoundedRectangleBorder(
@@ -41226,6 +41238,10 @@ class ServiceItemDue {
   // lastDoneDate + intervalDays when the schedule has a day interval and
   // has been approved at least once; null otherwise (never guessed).
   final DateTime? nextDueDate;
+  // The schedule's repeat interval (progress bars) and, for a one-time
+  // schedule, whether its single service is already approved.
+  final double? intervalKm;
+  final bool oneTimeDone;
   const ServiceItemDue({
     required this.itemId,
     required this.itemName,
@@ -41243,6 +41259,8 @@ class ServiceItemDue {
     this.lastApproverUid,
     this.returnReason,
     this.nextDueDate,
+    this.intervalKm,
+    this.oneTimeDone = false,
   });
 }
 
@@ -41401,17 +41419,36 @@ class ServiceMilestoneStatus {
 
 class ServiceMilestone {
   final int number; // k, 1-based
-  final double milestoneKm; // k * intervalKm
+  final double milestoneKm; // firstKm + (k - 1) * intervalKm
   final String status;
   // milestoneKm - currentKm: positive = still ahead, 0/negative = passed.
-  // Null whenever currentKm itself is unknown (no GPS, no manual reading).
+  // Null whenever currentKm itself is unknown (no GPS, no manual reading),
+  // and for a one-time schedule that is already done.
   final double? kmToMilestone;
+  final bool oneTimeDone;
   const ServiceMilestone({
     required this.number,
     required this.milestoneKm,
     required this.status,
     this.kmToMilestone,
+    this.oneTimeDone = false,
   });
+}
+
+// k-th milestone (1-based) of a schedule. [firstKm] null / <= 0 = the
+// original rule k * intervalKm (every existing schedule), otherwise
+// firstKm, firstKm + intervalKm, firstKm + 2 * intervalKm, ...
+double scheduleMilestoneKm(int k, {required double intervalKm, double? firstKm}) {
+  final first = (firstKm != null && firstKm > 0) ? firstKm : intervalKm;
+  return first + (k - 1) * intervalKm;
+}
+
+// Which milestone number an approved record's milestoneKm belongs to —
+// the inverse of scheduleMilestoneKm (round, as before).
+int scheduleMilestoneNumber(double milestoneKm, {required double intervalKm, double? firstKm}) {
+  final first = (firstKm != null && firstKm > 0) ? firstKm : intervalKm;
+  if (intervalKm <= 0) return 1;
+  return ((milestoneKm - first) / intervalKm).round() + 1;
 }
 
 // `completedMilestoneNumbers` = the k values that already have an APPROVED
@@ -41426,17 +41463,32 @@ ServiceMilestone computeNextMilestone({
   required DateTime now,
   int? intervalDays,
   DateTime? lastApprovedDoneDate,
+  // Optional schedule fields (absent on every schedule made before them):
+  // firstKm = the first service's km (default intervalKm); repeats false =
+  // one-time (only the first milestone is ever due).
+  double? firstKm,
+  bool repeats = true,
 }) {
+  if (!repeats && completedMilestoneNumbers.contains(1)) {
+    return ServiceMilestone(
+      number: 1,
+      milestoneKm: scheduleMilestoneKm(1, intervalKm: intervalKm, firstKm: firstKm),
+      status: ServiceMilestoneStatus.ok,
+      oneTimeDone: true,
+    );
+  }
   var k = 1;
   while (completedMilestoneNumbers.contains(k)) {
     k++;
   }
-  final milestoneKm = intervalKm * k;
+  final milestoneKm = scheduleMilestoneKm(k, intervalKm: intervalKm, firstKm: firstKm);
   final kmToMilestone = currentKm == null ? null : milestoneKm - currentKm;
 
   var status = ServiceMilestoneStatus.ok;
   if (kmToMilestone != null) {
-    if (kmToMilestone <= -intervalKm) {
+    // MISSED = the following milestone has also passed (a one-time
+    // schedule has none, so it is at worst OVERDUE).
+    if (repeats && kmToMilestone <= -intervalKm) {
       status = ServiceMilestoneStatus.missed;
     } else if (kmToMilestone <= 0) {
       status = ServiceMilestoneStatus.overdue;
@@ -41528,6 +41580,8 @@ ServiceItemDue computeScheduleStatus({
   Map<String, dynamic>? pendingOrReturned,
   required double? currentKm,
   required DateTime now,
+  double? firstKm,
+  bool repeats = true,
 }) {
   final completedNumbers = <int>{};
   DateTime? lastApprovedDoneDate;
@@ -41545,7 +41599,7 @@ ServiceItemDue computeScheduleStatus({
   for (final r in approvedRecords) {
     final milestoneKm = (r['milestoneKm'] as num?)?.toDouble();
     if (milestoneKm != null && intervalKm > 0) {
-      completedNumbers.add((milestoneKm / intervalKm).round());
+      completedNumbers.add(scheduleMilestoneNumber(milestoneKm, intervalKm: intervalKm, firstKm: firstKm));
     }
     final dt = r['serviceDate'] as DateTime?;
     if (dt != null && (lastApprovedDoneDate == null || dt.isAfter(lastApprovedDoneDate))) {
@@ -41570,11 +41624,14 @@ ServiceItemDue computeScheduleStatus({
     now: now,
     intervalDays: intervalDays,
     lastApprovedDoneDate: lastApprovedDoneDate,
+    firstKm: firstKm,
+    repeats: repeats,
   );
 
   String status;
   if (currentKm == null &&
       intervalKm > 0 &&
+      !milestone.oneTimeDone &&
       milestone.status == ServiceMilestoneStatus.ok) {
     status = ServiceItemDueStatus.kmUnknown;
   } else {
@@ -41612,11 +41669,20 @@ ServiceItemDue computeScheduleStatus({
     lastApproverName: lastApproverName,
     lastApproverUid: lastApproverUid,
     returnReason: returnReason,
-    nextDueDate: (intervalDays != null && intervalDays > 0 && lastApprovedDoneDate != null)
+    nextDueDate: (!milestone.oneTimeDone && intervalDays != null && intervalDays > 0 && lastApprovedDoneDate != null)
         ? lastApprovedDoneDate.add(Duration(days: intervalDays))
         : null,
+    intervalKm: intervalKm,
+    oneTimeDone: milestone.oneTimeDone,
   );
 }
+
+double? _scheduleFirstKm(Map<String, dynamic> schedule) {
+  final v = (schedule['firstKm'] as num?)?.toDouble();
+  return v != null && v > 0 ? v : null;
+}
+
+bool _scheduleRepeats(Map<String, dynamic> schedule) => schedule['repeats'] != false;
 
 // Short one-line summary for a single schedule's status — the per-item
 // line shown on the Truck Profile banner and vehicle pickers, matching
@@ -41639,6 +41705,7 @@ String serviceItemStatusSummary(ServiceItemDue d) {
     case ServiceItemDueStatus.kmUnknown:
       return 'KM UNKNOWN';
     default:
+      if (d.oneTimeDone) return 'DONE (one-time service)';
       if (d.lastDoneDate != null && d.milestoneKm != null) {
         return 'SERVICED ${_repairYmd(d.lastDoneDate!)} - next at '
             '${d.milestoneKm!.toStringAsFixed(0)} km';
@@ -41898,6 +41965,8 @@ List<ServiceAlert> computeServiceAlerts({
         ]),
         currentKm: currentKm,
         now: now,
+        firstKm: _scheduleFirstKm(schedule),
+        repeats: _scheduleRepeats(schedule),
       );
 
       // PROVISIONAL AWAITING_APPROVAL reads as green — the red/amber
@@ -43176,6 +43245,13 @@ class TruckRepairHubScreen extends StatelessWidget {
               title: 'Vehicle Service History',
               subtitle: 'Full scheduled-service timeline per vehicle',
               onTap: () => pushWebAware(context, const VehicleServiceHistoryScreen()),
+            ));
+            tiles.add(_tile(
+              index: tiles.length,
+              icon: Icons.table_chart_outlined,
+              title: 'Service Details',
+              subtitle: 'Every service record — table, per truck, export',
+              onTap: () => pushWebAware(context, const ServiceDetailsScreen()),
             ));
             tiles.add(_tile(
               index: tiles.length,
@@ -61695,6 +61771,11 @@ class _RepairStatusCountBadge extends StatelessWidget {
 // view, their summary/detailed exports, and the service approval detail.
 
 String _moneyCentsText(int? cents) => cents == null ? '-' : _formatMoney(_centsToMoney(cents));
+// Public wrappers for lib/service_details.dart (same text / viewer the
+// Service screens already use).
+String formatServiceMoneyCents(int? cents) => _moneyCentsText(cents);
+Widget serviceAttachmentsViewer(List<Map<String, dynamic>> photos, List<Map<String, dynamic>> voices) =>
+    _InspectionAttachmentsViewer(photos: photos, voices: voices);
 DateTime? _maintTs(Object? v) => v is Timestamp ? v.toDate() : (v is DateTime ? v : null);
 String _maintDateTime(DateTime? d) => d == null ? '-' : formatExportTimestamp(d);
 
@@ -62826,9 +62907,12 @@ Future<({double? km, String source})> fetchBestKnownKm(
     uidOverride: uidOverride,
     allowSummaryFallback: allowSummaryFallback,
   );
-  if (live != null) return (km: live, source: 'live GPS reading');
-
   final cached = await readVehicleKmCache(vehicleNumber, db: db);
+  // The live Traccar total on the Vehicle Meter: after a Traccar restore /
+  // device swap the raw total is far below the truck's real km, so the
+  // meter (never lower than the stored one) is what services are due on.
+  if (live != null) return (km: meterKmForLiveTotal(cached?.meter, live), source: 'live GPS reading');
+
   if (cached != null) {
     return (
       km: cached.km,
@@ -62952,7 +63036,10 @@ Future<Map<String, ({double? km, String source})>> fetchKmByVehicleForAlerts({
       for (final status in batch.vehicleStatuses) {
         if (status.isBike) continue;
         if (!needsLive.contains(status.vehicleNumber)) continue;
-        result[status.vehicleNumber] = (km: status.currentTotalKm, source: 'live GPS reading');
+        result[status.vehicleNumber] = (
+          km: meterKmForLiveTotal(bulk[status.vehicleNumber]?.meter, status.currentTotalKm),
+          source: 'live GPS reading',
+        );
       }
     } catch (e) {
       debugPrint('fetchKmByVehicleForAlerts: GPS batch failed: $e');
@@ -64532,6 +64619,8 @@ Future<List<ServiceItemDue>> fetchServiceItemsDueForVehicle(
       pendingOrReturned: latestPendingOrReturnedRecord(scheduleRecords),
       currentKm: currentKm,
       now: now,
+      firstKm: _scheduleFirstKm(data),
+      repeats: _scheduleRepeats(data),
     );
   }).toList();
 
@@ -64623,6 +64712,11 @@ class _ServiceItemsScreenState extends State<ServiceItemsScreen> {
     final warnBeforeKmController = TextEditingController(
       text: ((data?['warnBeforeKm'] as num?) ?? 1000).toString(),
     );
+    // Optional: first service km (default = the interval) and one-time.
+    final firstKmController = TextEditingController(
+      text: data?['firstKm'] != null ? (data!['firstKm'] as num).toString() : '',
+    );
+    var repeats = data?['repeats'] != false;
     String appliesTo = (data?['appliesTo'] ?? 'ALL').toString();
     final vehicleNumbersController = TextEditingController(
       text: ((data?['vehicleNumbers'] as List?) ?? const []).join(', '),
@@ -64678,6 +64772,26 @@ class _ServiceItemsScreenState extends State<ServiceItemsScreen> {
                     decoration: const InputDecoration(labelText: 'Interval (km) *'),
                   ),
                   const SizedBox(height: 12),
+                  TextField(
+                    key: const ValueKey('service-item-first-km'),
+                    controller: firstKmController,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'First service at (km, optional)',
+                      helperText: 'Empty = at the interval km',
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      const Expanded(child: Text('Repeats every interval')),
+                      Switch(
+                        key: const ValueKey('service-item-repeats'),
+                        value: repeats,
+                        onChanged: (v) => setDialogState(() => repeats = v),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
                   TextField(
                     controller: intervalDaysController,
                     keyboardType: TextInputType.number,
@@ -64864,6 +64978,10 @@ class _ServiceItemsScreenState extends State<ServiceItemsScreen> {
         'intervalKm': intervalKm,
         'intervalDays': int.tryParse(intervalDaysController.text.trim()),
         'warnBeforeKm': num.tryParse(warnBeforeKmController.text.trim()) ?? 1000,
+        'firstKm': (num.tryParse(firstKmController.text.trim()) ?? 0) > 0
+            ? num.tryParse(firstKmController.text.trim())
+            : null,
+        'repeats': repeats,
         'appliesTo': appliesTo,
         'vehicleNumbers': vehicleNumbers,
         'checklist': checklist,
@@ -65513,6 +65631,18 @@ class _ServiceRecordFormScreenState extends State<ServiceRecordFormScreen> {
         forceRefresh: true,
       ));
 
+      if (!mounted) return;
+      // Done km above the truck's Vehicle Meter: offer to raise the meter
+      // (never lower; audit event). Silent no-op when there is no meter
+      // yet or the user may not raise it.
+      await offerRaiseVehicleMeter(
+        context,
+        db: _db,
+        vehicleNumber: _vehicleNumber,
+        doneKm: currentKm.toDouble(),
+        recordNo: recordNoForEvent,
+        currentUidOverride: widget.currentUidOverride,
+      );
       if (!mounted) return;
       // Survives the pop below, so the technician still sees it on the
       // screen they return to (e.g. the Technical home Service card).

@@ -13,8 +13,10 @@
 // Delivery: PDF via package:printing (Android share/save sheet, browser
 // download on web); PNG via file_picker's saveFile (Android "Save as",
 // browser download on web).
+import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:excel/excel.dart' as xls;
 import 'package:file_picker/file_picker.dart';
 import 'package:image/image.dart' as img;
 import 'package:pdf/pdf.dart';
@@ -69,6 +71,10 @@ class TableExport {
   final String? timeZoneLabel;
   // Detailed export: one section per record after the summary table.
   final List<TableExportSection> sections;
+  // Very wide tables (e.g. Service Details' ~25 columns): A3 landscape so
+  // no column is squeezed to nothing. Off by default — every existing
+  // export keeps its A4 layout.
+  final bool largePage;
 
   const TableExport({
     required this.title,
@@ -82,6 +88,7 @@ class TableExport {
     this.extraHeaderLines = const [],
     this.timeZoneLabel,
     this.sections = const [],
+    this.largePage = false,
   });
 
   // More than 5 columns doesn't fit portrait A4 legibly.
@@ -178,7 +185,9 @@ Future<Uint8List> renderTableExportPdf(TableExport e, {pw.Font? font, pw.Font? b
     title: e.title,
     theme: unicode ? pw.ThemeData.withFont(base: font, bold: boldFont ?? font) : null,
   );
-  final format = e.landscape ? PdfPageFormat.a4.landscape : PdfPageFormat.a4;
+  final format = e.largePage
+      ? PdfPageFormat.a3.landscape
+      : (e.landscape ? PdfPageFormat.a4.landscape : PdfPageFormat.a4);
   final lines = e.headerLines;
   doc.addPage(
     pw.MultiPage(
@@ -444,5 +453,94 @@ Future<void> exportTablePng(TableExport e) async {
     bytes: bytes,
     mimeType: 'image/png',
     dialogTitle: 'Save ${e.title}',
+  );
+}
+
+// ---------------- Excel (.xlsx) / CSV ----------------
+// Plain sheets of text: a few header lines (title, generated, filters...),
+// a blank row, the column header row, then the rows. Uses package:excel,
+// already a dependency (Transport / Fuel / Site reports).
+class TableSheet {
+  final String name;
+  final List<String> headers;
+  final List<List<String>> rows;
+  const TableSheet({required this.name, required this.headers, required this.rows});
+}
+
+// Excel sheet names: max 31 chars, none of : \ / ? * [ ].
+String safeSheetName(String name) {
+  final s = name.replaceAll(RegExp(r'[:\\/?*\[\]]'), '-').trim();
+  return s.isEmpty ? 'Sheet' : (s.length > 31 ? s.substring(0, 31) : s);
+}
+
+Uint8List renderTableXlsx(List<TableSheet> sheets, {List<String> headerLines = const []}) {
+  final book = xls.Excel.createExcel();
+  final defaultName = book.getDefaultSheet() ?? 'Sheet1';
+  final used = <String>{};
+  for (var i = 0; i < sheets.length; i++) {
+    var name = safeSheetName(sheets[i].name);
+    while (used.contains(name)) {
+      name = safeSheetName('${name.substring(0, name.length > 27 ? 27 : name.length)} ${used.length + 1}');
+    }
+    used.add(name);
+    if (i == 0) {
+      book.rename(defaultName, name);
+    }
+    final sheet = book[name];
+    for (final l in headerLines) {
+      sheet.appendRow([xls.TextCellValue(l)]);
+    }
+    if (headerLines.isNotEmpty) sheet.appendRow([xls.TextCellValue('')]);
+    final headerRow = sheet.maxRows;
+    sheet.appendRow([for (final h in sheets[i].headers) xls.TextCellValue(h)]);
+    for (var c = 0; c < sheets[i].headers.length; c++) {
+      sheet.cell(xls.CellIndex.indexByColumnRow(columnIndex: c, rowIndex: headerRow)).cellStyle =
+          xls.CellStyle(bold: true);
+    }
+    for (final r in sheets[i].rows) {
+      sheet.appendRow([for (final c in r) xls.TextCellValue(c)]);
+    }
+  }
+  final bytes = book.encode();
+  return Uint8List.fromList(bytes ?? const []);
+}
+
+String _csvCell(String v) =>
+    v.contains(RegExp('[",\n\r]')) ? '"${v.replaceAll('"', '""')}"' : v;
+
+// One CSV file; several sheets follow each other, each under a "# name"
+// line and separated by a blank line.
+String renderTableCsv(List<TableSheet> sheets, {List<String> headerLines = const []}) {
+  final b = StringBuffer();
+  for (final l in headerLines) {
+    b.writeln(_csvCell(l));
+  }
+  for (var i = 0; i < sheets.length; i++) {
+    if (b.isNotEmpty) b.writeln();
+    if (sheets.length > 1) b.writeln(_csvCell('# ${sheets[i].name}'));
+    b.writeln(sheets[i].headers.map(_csvCell).join(','));
+    for (final r in sheets[i].rows) {
+      b.writeln(r.map(_csvCell).join(','));
+    }
+  }
+  return b.toString();
+}
+
+Future<void> exportTableXlsx(String fileName, List<TableSheet> sheets, {List<String> headerLines = const []}) async {
+  await FilePicker.saveFile(
+    fileName: fileName,
+    bytes: renderTableXlsx(sheets, headerLines: headerLines),
+    dialogTitle: 'Save $fileName',
+  );
+}
+
+Future<void> exportTableCsv(String fileName, List<TableSheet> sheets, {List<String> headerLines = const []}) async {
+  // UTF-8 BOM so Excel opens Sinhala / Tamil names correctly.
+  final bytes = Uint8List.fromList([0xEF, 0xBB, 0xBF, ...utf8.encode(renderTableCsv(sheets, headerLines: headerLines))]);
+  await FilePicker.saveFile(
+    fileName: fileName,
+    bytes: bytes,
+    mimeType: 'text/csv',
+    dialogTitle: 'Save $fileName',
   );
 }
