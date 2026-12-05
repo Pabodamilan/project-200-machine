@@ -71,7 +71,8 @@ import 'fuel_logic.dart'
 import 'widgets/table_export.dart';
 import 'service_details.dart' show ServiceDetailsScreen;
 import 'vehicle_meter_logic.dart';
-import 'vehicle_meter_widgets.dart' show VehicleMeterCluster, offerRaiseVehicleMeter;
+import 'vehicle_meter_widgets.dart' show VehicleMeterCluster, VehicleNextServices, offerRaiseVehicleMeter;
+import 'garage_ui.dart';
 
 // Forces every keystroke to uppercase, cursor position preserved — applied
 // via `inputFormatters` (not `onChanged`, which only reacts after Flutter's
@@ -31759,6 +31760,10 @@ class VehicleKmCache {
   }
 
   static bool _isDenied(String op) => _isFresh(_deniedAt[op], deniedBackoff);
+
+  // The device list if one was fetched within its TTL — read-only peek for
+  // UI that must not trigger a Traccar call (Garage card GPS dots).
+  static List<Map<String, dynamic>>? get cachedDevices => _isFresh(_devicesAt, ttl) ? _devices : null;
   static bool get readDenied => _isDenied('read') || _isDenied('bulk');
   static bool get writeDenied => _isDenied('write');
 
@@ -32601,8 +32606,30 @@ void showGarageServiceHistoryDialog({
       title: Text('Service History — $vehicleNumber'),
       content: SizedBox(
         width: 420,
-        child: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-          stream: FirebaseFirestore.instance
+        child: GarageServiceHistoryList(collectionName: collectionName, vehicleId: vehicleId),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text('Close'),
+        ),
+      ],
+    ),
+  );
+}
+
+// The Garage service-history list (trucks|bikes/{id}/serviceHistory, newest
+// first) — shown in the History dialog and the detail's History tab.
+class GarageServiceHistoryList extends StatelessWidget {
+  final String collectionName;
+  final String vehicleId;
+  final FirebaseFirestore? db;
+  const GarageServiceHistoryList({super.key, required this.collectionName, required this.vehicleId, this.db});
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          stream: (db ?? FirebaseFirestore.instance)
               .collection(collectionName)
               .doc(vehicleId)
               .collection(kServiceHistorySubcollection)
@@ -32676,16 +32703,8 @@ void showGarageServiceHistoryDialog({
               },
             );
           },
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(dialogContext),
-          child: const Text('Close'),
-        ),
-      ],
-    ),
-  );
+        );
+  }
 }
 
 // Add (existingType: null) / Edit (existingType: the doc being edited)
@@ -32888,7 +32907,8 @@ void _showLogServiceTypeDialog({
 // is a wholly separate, independent per-type tracking layer underneath it.
 class _ServiceTypesSection extends StatelessWidget {
   final GarageVehicleStatus status;
-  const _ServiceTypesSection({required this.status});
+  final FirebaseFirestore? db;
+  const _ServiceTypesSection({required this.status, this.db});
 
   @override
   Widget build(BuildContext context) {
@@ -32919,7 +32939,7 @@ class _ServiceTypesSection extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-              stream: FirebaseFirestore.instance
+              stream: (db ?? FirebaseFirestore.instance)
                   .collection(status.collectionName)
                   .doc(status.vehicleId)
                   .collection(kServiceTypesSubcollection)
@@ -33105,112 +33125,317 @@ class _ServiceTypesSection extends StatelessWidget {
 // (wide screens, unchanged) and _GarageVehicleDetailScreen below (narrow
 // screens, a separate pushed screen instead of a permanently-visible
 // detail pane), so the two layouts can never drift apart.
-class _GarageVehicleDetailBody extends StatelessWidget {
+// Per-vehicle Garage view: the Vehicle Meter cluster (trucks) as the
+// header, then a sticky row of quick actions (only those the user already
+// has) + tabs Overview / Services / History / Parts with a fade-through.
+// Same data, same dialogs and screens as before — only arranged.
+class GarageVehicleDetailBody extends StatefulWidget {
   final GarageVehicleStatus status;
   final VoidCallback onLogService;
+  final String userName;
+  // Test seams — production passes none.
+  final FirebaseFirestore? firestoreOverride;
+  final String? currentUidOverride;
+  final ({bool dailyCheck, bool repair, bool parts})? permsOverride;
 
-  const _GarageVehicleDetailBody({
+  const GarageVehicleDetailBody({
+    super.key,
     required this.status,
     required this.onLogService,
+    this.userName = '',
+    this.firestoreOverride,
+    this.currentUidOverride,
+    this.permsOverride,
   });
 
   @override
-  Widget build(BuildContext context) {
+  State<GarageVehicleDetailBody> createState() => _GarageVehicleDetailBodyState();
+}
+
+class _GarageVehicleDetailBodyState extends State<GarageVehicleDetailBody> {
+  int _tab = 0;
+  final ValueNotifier<({double? km, bool loaded})> _meter = ValueNotifier((km: null, loaded: false));
+  late final Future<({bool dailyCheck, bool repair, bool parts})> _perms = _loadPerms();
+
+  GarageVehicleStatus get status => widget.status;
+
+  // Same gates the rest of the app uses: Daily Checks = SERVICE_VIEW,
+  // new repair = REPORT_DEFECT, parts map = admin / owner / management.
+  Future<({bool dailyCheck, bool repair, bool parts})> _loadPerms() async {
+    final o = widget.permsOverride;
+    if (o != null) return o;
+    try {
+      final uid = widget.currentUidOverride ?? FirebaseAuth.instance.currentUser?.uid;
+      if (uid == null) return (dailyCheck: false, repair: false, parts: false);
+      final doc = await (widget.firestoreOverride ?? FirebaseFirestore.instance).collection('users').doc(uid).get();
+      final d = doc.data();
+      final role = d?['role'] as String?;
+      return (
+        dailyCheck: hasRepairPerm(d, kPermServiceView),
+        repair: hasRepairPerm(d, kPermReportDefect),
+        parts: role == 'admin' || role == 'owner' || role == 'management',
+      );
+    } catch (e) {
+      debugPrint('GarageVehicleDetailBody perms: $e');
+      return (dailyCheck: false, repair: false, parts: false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _meter.dispose();
+    super.dispose();
+  }
+
+  List<GarageQuickAction> _actions(({bool dailyCheck, bool repair, bool parts}) p) => [
+        GarageQuickAction(id: 'service', label: 'Service', icon: Icons.build, onTap: widget.onLogService),
+        GarageQuickAction(
+          id: 'history',
+          label: 'History',
+          icon: Icons.history,
+          onTap: () => showGarageServiceHistoryDialog(
+            context: context,
+            collectionName: status.collectionName,
+            vehicleId: status.vehicleId,
+            vehicleNumber: status.vehicleNumber,
+          ),
+        ),
+        if (!status.isBike && p.dailyCheck)
+          GarageQuickAction(
+            id: 'daily-check',
+            label: 'Daily check',
+            icon: Icons.water_drop_outlined,
+            onTap: () => pushWebAware(context, const DailyChecksScreen()),
+          ),
+        if (!status.isBike && p.repair)
+          GarageQuickAction(
+            id: 'repair',
+            label: 'Repair',
+            icon: Icons.car_repair,
+            onTap: () => pushWebAware(
+              context,
+              AddRepairScreen(userName: widget.userName, vehicleNumber: status.vehicleNumber),
+            ),
+          ),
+      ];
+
+  List<String> _tabs(bool parts) => ['Overview', 'Services', 'History', if (parts && !status.isBike) 'Parts'];
+
+  Widget _overview() {
     final progress = status.serviceIntervalKm <= 0
         ? 0.0
-        : (status.kmSinceLastService / status.serviceIntervalKm).clamp(
-            0.0,
-            1.0,
-          );
+        : (status.kmSinceLastService / status.serviceIntervalKm).clamp(0.0, 1.0).toDouble();
     final kmRemaining = status.kmRemaining;
     final isOverdue = kmRemaining < 0;
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(14),
+    final health = isOverdue ? GarageHealth.overdue : (progress >= 0.9 ? GarageHealth.dueSoon : GarageHealth.ok);
+    return GarageSection(
+      key: const ValueKey('garage-tab-body-overview'),
+      title: 'Garage service interval',
+      icon: Icons.speed,
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          // Vehicle Meter cluster (odometer + live speed) and the truck's
-          // next services, due on that meter.
-          if (!status.isBike) ...[
-            VehicleMeterCluster(
-              key: ValueKey('garage-meter-${status.vehicleNumber}'),
-              vehicleNumber: status.vehicleNumber,
-              traccarDeviceId: status.deviceId,
-            ),
-            const SizedBox(height: 14),
-          ],
-          Card(
-            elevation: 2,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    status.vehicleNumber,
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    'KM Since Last Service: '
-                    '${status.kmSinceLastService.toStringAsFixed(1)} km / '
-                    '${status.serviceIntervalKm.toStringAsFixed(0)} km',
-                    style: const TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 8),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(4),
-                    child: LinearProgressIndicator(
-                      value: progress.toDouble(),
-                      minHeight: 10,
-                      backgroundColor: Colors.grey[300],
-                      color: isOverdue ? Colors.red : AppTheme.primaryMid,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  Text(
-                    isOverdue
-                        ? 'Service Overdue by ${(-kmRemaining).toStringAsFixed(1)} km'
-                        : 'KM Remaining to Next Service: ${kmRemaining.toStringAsFixed(1)} km',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: isOverdue ? Colors.red : Colors.black87,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton.icon(
-                      onPressed: onLogService,
-                      icon: const Icon(Icons.build, color: Colors.white),
-                      label: const Text(
-                        'Log Service',
-                        style: TextStyle(color: Colors.white),
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.brown[800],
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                      ),
-                    ),
-                  ),
-                ],
+          Row(
+            children: [
+              Expanded(
+                child: Text(status.vehicleNumber,
+                    style: AppText.title.copyWith(fontSize: GarageDims.of(kGarageDensity).titleFont)),
+              ),
+              GarageStatusChip(health: health),
+            ],
+          ),
+          const SizedBox(height: GarageTokens.s8),
+          Text(
+            'KM Since Last Service: '
+            '${status.kmSinceLastService.toStringAsFixed(1)} km / '
+            '${status.serviceIntervalKm.toStringAsFixed(0)} km',
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 6),
+          TweenAnimationBuilder<double>(
+            tween: Tween(begin: 0, end: progress),
+            duration: GarageTokens.dur(context, GarageTokens.slow),
+            curve: GarageTokens.curve,
+            builder: (_, v, _) => ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: LinearProgressIndicator(
+                key: const ValueKey('garage-interval-bar'),
+                value: v,
+                minHeight: 10,
+                backgroundColor: GarageTokens.surfaceBorder,
+                color: GarageTokens.fill(health),
               ),
             ),
           ),
-          const SizedBox(height: 14),
-          _ServiceTypesSection(status: status),
-          const SizedBox(height: 14),
-          _DailyKmHistorySection(status: status),
+          const SizedBox(height: GarageTokens.s8),
+          Text(
+            isOverdue
+                ? 'Service Overdue by ${(-kmRemaining).toStringAsFixed(1)} km'
+                : 'KM Remaining to Next Service: ${kmRemaining.toStringAsFixed(1)} km',
+            style: TextStyle(
+              fontWeight: FontWeight.bold,
+              color: isOverdue ? GarageTokens.overdue : AppColors.textPrimary,
+            ),
+          ),
+          const SizedBox(height: GarageTokens.s12),
+          FilledButton.icon(
+            key: const ValueKey('garage-log-service'),
+            onPressed: widget.onLogService,
+            icon: const Icon(Icons.build),
+            label: const Text('Log Service'),
+            style: FilledButton.styleFrom(
+              backgroundColor: GarageTokens.heroBg,
+              foregroundColor: GarageTokens.heroText,
+              minimumSize: const Size(0, 44),
+              padding: const EdgeInsets.symmetric(vertical: 10),
+            ),
+          ),
         ],
       ),
     );
   }
+
+  Widget _services() => Column(
+        key: const ValueKey('garage-tab-body-services'),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!status.isBike)
+            GarageSection(
+              title: 'Next services (on the meter)',
+              icon: Icons.event_available,
+              child: ValueListenableBuilder<({double? km, bool loaded})>(
+                valueListenable: _meter,
+                builder: (_, m, _) => VehicleNextServices(
+                  vehicleNumber: status.vehicleNumber,
+                  meterKm: m.km,
+                  meterLoaded: m.loaded,
+                  firestoreOverride: widget.firestoreOverride,
+                ),
+              ),
+            ),
+          _ServiceTypesSection(status: status, db: widget.firestoreOverride),
+        ],
+      );
+
+  Widget _history() => Column(
+        key: const ValueKey('garage-tab-body-history'),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GarageSection(
+            title: 'Service history',
+            icon: Icons.history,
+            child: GarageServiceHistoryList(
+              collectionName: status.collectionName,
+              vehicleId: status.vehicleId,
+              db: widget.firestoreOverride,
+            ),
+          ),
+          _DailyKmHistorySection(status: status),
+        ],
+      );
+
+  Widget _parts() => GarageSection(
+        key: const ValueKey('garage-tab-body-parts'),
+        title: 'Truck parts map',
+        icon: Icons.local_shipping_outlined,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('Repairs by part, at a glance, for ${status.vehicleNumber}.', style: AppText.caption),
+            const SizedBox(height: GarageTokens.s12),
+            OutlinedButton.icon(
+              key: const ValueKey('garage-open-parts'),
+              onPressed: () => pushWebAware(
+                context,
+                VehicleHealthScreen(initialVehicleNumber: status.vehicleNumber),
+              ),
+              icon: const Icon(Icons.open_in_new),
+              label: const Text('OPEN PARTS MAP'),
+            ),
+          ],
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<({bool dailyCheck, bool repair, bool parts})>(
+      future: _perms,
+      builder: (context, snap) {
+        final p = snap.data ?? (dailyCheck: false, repair: false, parts: false);
+        final tabs = _tabs(p.parts);
+        final tab = _tab.clamp(0, tabs.length - 1);
+        final body = switch (tabs[tab]) {
+          'Services' => _services(),
+          'History' => _history(),
+          'Parts' => _parts(),
+          _ => _overview(),
+        };
+        final textScale = MediaQuery.textScalerOf(context).scale(1);
+        return CustomScrollView(
+          key: const ValueKey('garage-detail'),
+          slivers: [
+            if (!status.isBike)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+                  child: VehicleMeterCluster(
+                    key: ValueKey('garage-meter-${status.vehicleNumber}'),
+                    vehicleNumber: status.vehicleNumber,
+                    traccarDeviceId: status.deviceId,
+                    firestoreOverride: widget.firestoreOverride,
+                    currentUidOverride: widget.currentUidOverride,
+                    showNextServices: false,
+                    onMeterKm: (km) => _meter.value = (km: km, loaded: true),
+                  ),
+                ),
+              ),
+            SliverPersistentHeader(
+              pinned: true,
+              delegate: _GarageStickyHeader(
+                extent: GarageDims.of(kGarageDensity).stickyExtent + (textScale - 1).clamp(0.0, 1.0) * 16,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    GarageQuickActions(actions: _actions(p)),
+                    const SizedBox(height: 4),
+                    GarageTabSelector(tabs: tabs, index: tab, onChanged: (i) => setState(() => _tab = i)),
+                  ],
+                ),
+              ),
+            ),
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 20),
+              sliver: SliverToBoxAdapter(child: GarageFadeThrough(child: body)),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _GarageStickyHeader extends SliverPersistentHeaderDelegate {
+  final double extent;
+  final Widget child;
+  _GarageStickyHeader({required this.extent, required this.child});
+  @override
+  double get minExtent => extent;
+  @override
+  double get maxExtent => extent;
+  @override
+  Widget build(BuildContext context, double shrinkOffset, bool overlapsContent) => Container(
+        key: const ValueKey('garage-sticky'),
+        color: GarageTokens.surfaceAlt,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: child,
+      );
+  @override
+  bool shouldRebuild(covariant _GarageStickyHeader old) => old.extent != extent || old.child != child;
 }
 
 // PART B (isolated addition) — Daily KM History, shared via
@@ -33593,8 +33818,9 @@ class _GarageVehicleDetailScreenState
               ),
             );
           }
-          return _GarageVehicleDetailBody(
+          return GarageVehicleDetailBody(
             status: status,
+            userName: widget.userName,
             onLogService: () => _showLogServiceDialog(status),
           );
         },
@@ -35709,24 +35935,62 @@ class _UnloadingSiteViewerScreenState
 
 class GarageScreen extends StatefulWidget {
   final String name;
-  const GarageScreen({super.key, required this.name});
+  // Test seams only — production passes neither (same queries as before).
+  final FirebaseFirestore? firestoreOverride;
+  final Future<({bool qualifies, List<ServiceAlert> alerts, bool hasPartialData, bool canDoService})>? alertsFutureOverride;
+  const GarageScreen({super.key, required this.name, this.firestoreOverride, this.alertsFutureOverride});
 
   @override
   State<GarageScreen> createState() => _GarageScreenState();
 }
 
+// Garage hub: dark animated hero (truck scene + fleet health ring) over the
+// Trucks / Bikes / Notifications tabs. The company-truck list is listened
+// to ONCE here and shared by the hero and the Trucks tab; fleet counts come
+// from the same ServiceAlertsCache result the truck rows already used, km
+// from the shared (5-min cached) vehicle_km_cache bulk read.
 class _GarageScreenState extends State<GarageScreen>
     with SingleTickerProviderStateMixin {
   late final TabController _tabController;
+  FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
+
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _trucksSub;
+  List<QueryDocumentSnapshot<Map<String, dynamic>>>? _trucks;
+  Object? _trucksError;
+  late final Future<({bool qualifies, List<ServiceAlert> alerts, bool hasPartialData, bool canDoService})>
+      _alertsFuture = widget.alertsFutureOverride ?? _loadAlertsForCurrentUser();
+  late final Future<Map<String, VehicleKmCacheEntry>> _kmFuture =
+      VehicleKmCache.allCached(db: widget.firestoreOverride).catchError((Object _) => <String, VehicleKmCacheEntry>{});
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 3, vsync: this);
+    _listenTrucks();
+  }
+
+  void _listenTrucks() {
+    _trucksSub?.cancel();
+    _trucksSub = _db.collection('trucks').where('isCompanyTruck', isEqualTo: true).snapshots().listen(
+      (snap) {
+        if (!mounted) return;
+        setState(() {
+          _trucksError = null;
+          _trucks = snap.docs.where((doc) {
+            final gpsDeviceId = (doc.data()['gpsDeviceId'] as String?)?.trim();
+            return gpsDeviceId != null && gpsDeviceId.isNotEmpty;
+          }).toList();
+        });
+      },
+      onError: (Object e) {
+        if (mounted) setState(() => _trucksError = e);
+      },
+    );
   }
 
   @override
   void dispose() {
+    _trucksSub?.cancel();
     _tabController.dispose();
     super.dispose();
   }
@@ -35741,41 +36005,150 @@ class _GarageScreenState extends State<GarageScreen>
     }
   }
 
+  Widget _hero(BoxConstraints c) {
+    final numbers = [for (final t in _trucks ?? const []) (t.data()['truckNumber'] ?? '').toString()];
+    return FutureBuilder(
+      future: _alertsFuture,
+      builder: (context, snap) {
+        final counts = (_trucks == null || snap.data == null)
+            ? null
+            : garageFleetHealth(truckNumbers: numbers, alerts: snap.data!.alerts).counts;
+        // Short screens (and once the list is scrolled down): the slim
+        // ring + counts strip; otherwise the hero (phone layout < 600 px).
+        final d = GarageDims.of(kGarageDensity);
+        final strip = MediaQuery.sizeOf(context).height < d.stripBelowHeight || _heroCollapsed;
+        return AnimatedSwitcher(
+          duration: GarageTokens.dur(context, GarageTokens.normal),
+          switchInCurve: GarageTokens.curve,
+          switchOutCurve: GarageTokens.curve,
+          // Height animates with the swap (size + fade), top-anchored.
+          transitionBuilder: (child, a) => SizeTransition(
+            sizeFactor: a,
+            alignment: Alignment.topCenter,
+            child: FadeTransition(opacity: a, child: child),
+          ),
+          child: strip
+              ? GarageHeroStrip(key: const ValueKey('strip'), counts: counts)
+              : GarageHero(key: const ValueKey('hero'), counts: counts, compact: c.maxWidth < 600),
+        );
+      },
+    );
+  }
+
+  // Collapse the hero to the strip when a list below is scrolled down;
+  // expand again back at the top (hysteresis 8 / 40 px).
+  bool _heroCollapsed = false;
+  bool _onScroll(ScrollNotification n) {
+    if (n.metrics.axis != Axis.vertical || n is! ScrollUpdateNotification) return false;
+    final px = n.metrics.pixels;
+    if (!_heroCollapsed && px > 40) {
+      setState(() => _heroCollapsed = true);
+    } else if (_heroCollapsed && px < 8) {
+      setState(() => _heroCollapsed = false);
+    }
+    return false;
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      backgroundColor: GarageTokens.surfaceAlt,
       appBar: AppBar(
         title: const Text('Garage'),
-        backgroundColor: Colors.brown[800],
-        foregroundColor: Colors.white,
+        backgroundColor: GarageTokens.heroBg,
+        foregroundColor: GarageTokens.heroText,
         actions: [
           const SupervisorSwitchButton(),
           IconButton(icon: const Icon(Icons.logout), onPressed: _logout),
         ],
-        bottom: TabBar(
-          controller: _tabController,
-          tabs: const [
-            Tab(text: 'Trucks', icon: Icon(Icons.local_shipping)),
-            Tab(text: 'Bikes', icon: Icon(Icons.two_wheeler)),
-            Tab(text: 'Notifications', icon: Icon(Icons.notifications)),
-          ],
-        ),
       ),
-      body: TabBarView(
-        controller: _tabController,
-        children: [
-          _GarageTrucksTab(userName: widget.name),
-          _GarageBikesTab(userName: widget.name),
-          const _GarageNotificationsTab(),
-        ],
-      ),
+      body: LayoutBuilder(builder: (context, c) {
+        return Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 1400),
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(GarageTokens.s12, GarageTokens.s12, GarageTokens.s12, 0),
+                  child: _hero(c),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(GarageTokens.s12, 6, GarageTokens.s12, 0),
+                  child: TabBar(
+                    controller: _tabController,
+                    labelColor: GarageTokens.awaiting,
+                    unselectedLabelColor: AppColors.textSecondary,
+                    indicatorSize: TabBarIndicatorSize.tab,
+                    dividerColor: Colors.transparent,
+                    indicator: BoxDecoration(
+                      color: GarageTokens.awaitingBg,
+                      borderRadius: BorderRadius.circular(GarageTokens.radiusChip),
+                    ),
+                    tabs: const [
+                      Tab(height: 36, child: _GarageTabLabel(icon: Icons.local_shipping, text: 'Trucks')),
+                      Tab(height: 36, child: _GarageTabLabel(icon: Icons.two_wheeler, text: 'Bikes')),
+                      Tab(height: 36, child: _GarageTabLabel(icon: Icons.notifications, text: 'Notifications')),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: NotificationListener<ScrollNotification>(
+                    onNotification: _onScroll,
+                    child: TabBarView(
+                    controller: _tabController,
+                    children: [
+                      _GarageTrucksTab(
+                        userName: widget.name,
+                        trucks: _trucks,
+                        trucksError: _trucksError,
+                        onRetry: _listenTrucks,
+                        alertsFuture: _alertsFuture,
+                        kmFuture: _kmFuture,
+                      ),
+                      _GarageBikesTab(userName: widget.name),
+                      const _GarageNotificationsTab(),
+                    ],
+                  ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      }),
     );
   }
 }
 
+class _GarageTabLabel extends StatelessWidget {
+  final IconData icon;
+  final String text;
+  const _GarageTabLabel({required this.icon, required this.text});
+  @override
+  Widget build(BuildContext context) => FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [Icon(icon, size: 17), const SizedBox(width: 6), Text(text, style: const TextStyle(fontSize: 13))],
+        ),
+      );
+}
+
 class _GarageTrucksTab extends StatefulWidget {
   final String userName;
-  const _GarageTrucksTab({required this.userName});
+  final List<QueryDocumentSnapshot<Map<String, dynamic>>>? trucks;
+  final Object? trucksError;
+  final VoidCallback onRetry;
+  final Future<({bool qualifies, List<ServiceAlert> alerts, bool hasPartialData, bool canDoService})> alertsFuture;
+  final Future<Map<String, VehicleKmCacheEntry>> kmFuture;
+  const _GarageTrucksTab({
+    required this.userName,
+    required this.trucks,
+    required this.trucksError,
+    required this.onRetry,
+    required this.alertsFuture,
+    required this.kmFuture,
+  });
 
   @override
   State<_GarageTrucksTab> createState() => _GarageTrucksTabState();
@@ -35784,11 +36157,6 @@ class _GarageTrucksTab extends StatefulWidget {
 class _GarageTrucksTabState extends State<_GarageTrucksTab> {
   QueryDocumentSnapshot<Map<String, dynamic>>? _selectedTruck;
   Future<GarageVehicleStatus?>? _statusFuture;
-  // One batched fetch (ServiceAlertsCache, shared across every row) for the
-  // separate approval-workflow service-due status — distinct from this
-  // screen's own GarageVehicleStatus/kmSinceLastService tracking above.
-  late final Future<({bool qualifies, List<ServiceAlert> alerts, bool hasPartialData, bool canDoService})>
-      _serviceAlertsFuture = _loadAlertsForCurrentUser();
 
   void _selectTruck(QueryDocumentSnapshot<Map<String, dynamic>> truck) {
     setState(() {
@@ -35820,107 +36188,146 @@ class _GarageTrucksTabState extends State<_GarageTrucksTab> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    // Same breakpoint WebAppShell already uses for its own desktop-sidebar-
-    // vs-mobile-body split — above it, today's side-by-side Row (list +
-    // permanent detail pane) has room to breathe; below it (a phone, or a
-    // narrow browser window), that same Row would squeeze the detail pane
-    // into ~150-200px, so tapping a truck instead pushes a full-screen
-    // _GarageVehicleDetailScreen.
-    final isWide =
-        MediaQuery.of(context).size.width > WebAppShell.desktopBreakpoint;
+  // GPS dot only from positions some other screen ALREADY fetched (Live
+  // Tracking / the km code) within the last 2 minutes — no new polling.
+  ClusterMotion? _gpsFor(Map<String, dynamic> truck) {
+    final positions = TraccarService.lastPositions;
+    final at = TraccarService.lastPositionsAt;
+    final devices = VehicleKmCache.cachedDevices;
+    if (positions == null || at == null || devices == null) return null;
+    if (DateTime.now().difference(at) > const Duration(minutes: 2)) return null;
+    final uid = (truck['gpsDeviceId'] ?? '').toString().trim();
+    final dev = devices.where((d) => (d['uniqueId'] ?? '').toString() == uid).toList();
+    if (dev.isEmpty) return null;
+    final id = (dev.first['id'] as num?)?.toInt();
+    final p = positions.where((p) => (p['deviceId'] as num?)?.toInt() == id).toList();
+    if (p.isEmpty) return ClusterMotion.offline;
+    final attrs = p.first['attributes'] is Map ? p.first['attributes'] as Map : const {};
+    return clusterMotion(
+      reachable: true,
+      kmh: knotsToKmh(p.first['speed']),
+      fixTime: DateTime.tryParse((p.first['fixTime'] ?? '').toString()),
+      ignition: attrs['ignition'] is bool ? attrs['ignition'] as bool : null,
+      motion: attrs['motion'] is bool ? attrs['motion'] as bool : null,
+      now: DateTime.now(),
+    );
+  }
 
-    final truckList = StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: FirebaseFirestore.instance
-          .collection('trucks')
-          .where('isCompanyTruck', isEqualTo: true)
-          .snapshots(),
-      builder: (context, snapshot) {
-        final docs = snapshot.data?.docs ?? [];
-        final trucks = docs.where((doc) {
-          final gpsDeviceId = (doc.data()['gpsDeviceId'] as String?)?.trim();
-          return gpsDeviceId != null && gpsDeviceId.isNotEmpty;
-        }).toList();
-        if (trucks.isEmpty) {
-          return const Padding(
-            padding: EdgeInsets.all(16),
-            child: Text(
-              'No company trucks with a GPS device set yet.',
-              style: TextStyle(fontSize: 12),
-            ),
-          );
-        }
-        return ListView.builder(
-          itemCount: trucks.length,
-          itemBuilder: (context, index) {
-            final truck = trucks[index];
-            final truckNumber = (truck.data()['truckNumber'] ?? '')
-                .toString();
-            final isSelected = isWide && truck.id == _selectedTruck?.id;
-            return ListTile(
-              selected: isSelected,
-              selectedTileColor: AppTheme.primaryMid.withOpacity(0.08),
-              leading: CircleAvatar(
-                radius: 20,
-                backgroundColor: AppTheme.accent.withOpacity(0.15),
-                child: const Icon(
-                  Icons.local_shipping,
-                  color: AppTheme.accent,
-                  size: 22,
-                ),
-              ),
-              title: Text(truckNumber),
-              subtitle: _ServiceDueRowChip(
-                alertsFuture: _serviceAlertsFuture,
-                vehicleNumber: truckNumber,
-              ),
-              trailing: IconButton(
-                icon: const Icon(Icons.history),
-                tooltip: 'View History',
-                onPressed: () => showGarageServiceHistoryDialog(
+  void _open(QueryDocumentSnapshot<Map<String, dynamic>> truck, bool isWide) {
+    if (isWide) {
+      _selectTruck(truck);
+    } else {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => _GarageVehicleDetailScreen(
+            vehicleDoc: truck,
+            isBike: false,
+            userName: widget.userName,
+          ),
+        ),
+      );
+    }
+  }
+
+  Widget _cards(bool isWide, double width) {
+    if (widget.trucksError != null) {
+      return GarageInlineMessage(
+        text: 'Could not load trucks: ${widget.trucksError}',
+        icon: Icons.error_outline,
+        color: GarageTokens.overdue,
+        onRetry: widget.onRetry,
+      );
+    }
+    final trucks = widget.trucks;
+    if (trucks == null) return const GarageInlineLoading(text: 'Loading trucks…');
+    if (trucks.isEmpty) {
+      return const GarageInlineMessage(text: 'No company trucks with a GPS device set yet.', icon: Icons.local_shipping);
+    }
+    return FutureBuilder(
+      future: widget.alertsFuture,
+      builder: (context, alertSnap) => FutureBuilder<Map<String, VehicleKmCacheEntry>>(
+        future: widget.kmFuture,
+        builder: (context, kmSnap) {
+          final numbers = [for (final t in trucks) (t.data()['truckNumber'] ?? '').toString()];
+          final worst = alertSnap.data == null
+              ? const <String, ServiceAlert?>{}
+              : garageFleetHealth(truckNumbers: numbers, alerts: alertSnap.data!.alerts).worstByTruck;
+          final km = kmSnap.data ?? const <String, VehicleKmCacheEntry>{};
+          Widget card(int i) {
+            final truck = trucks[i];
+            final number = numbers[i];
+            return RepaintBoundary(
+              child: GarageTruckCard(
+                key: ValueKey('garage-truck-$number'),
+                index: i,
+                truckNumber: number,
+                ownership: truckOwnership(truck.data()),
+                km: km[number]?.km,
+                alert: worst[number],
+                gps: _gpsFor(truck.data()),
+                selected: isWide && truck.id == _selectedTruck?.id,
+                onTap: () => _open(truck, isWide),
+                onHistory: () => showGarageServiceHistoryDialog(
                   context: context,
                   collectionName: 'trucks',
                   vehicleId: truck.id,
-                  vehicleNumber: truckNumber,
+                  vehicleNumber: number,
                 ),
               ),
-              onTap: () {
-                if (isWide) {
-                  _selectTruck(truck);
-                } else {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => _GarageVehicleDetailScreen(
-                        vehicleDoc: truck,
-                        isBike: false,
-                        userName: widget.userName,
-                      ),
-                    ),
-                  );
-                }
-              },
             );
-          },
-        );
-      },
-    );
+          }
 
-    if (!isWide) {
-      return truckList;
-    }
+          final dims = GarageDims.of(kGarageDensity);
+          final pad = EdgeInsets.symmetric(horizontal: GarageTokens.s12, vertical: dims.cardGap + 4);
+          // Tablet widths (no side detail pane): a grid of cards.
+          if (!isWide && width >= 600) {
+            // Cell height follows the text scale so a card never clips.
+            final scale = MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 2.0);
+            return GridView.builder(
+              key: const ValueKey('garage-truck-grid'),
+              padding: pad,
+              gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 380,
+                mainAxisExtent: dims.cardExtent * scale + 8,
+                crossAxisSpacing: dims.cardGap + 2,
+                mainAxisSpacing: dims.cardGap,
+              ),
+              itemCount: trucks.length,
+              itemBuilder: (_, i) => card(i),
+            );
+          }
+          return ListView.separated(
+            key: const ValueKey('garage-truck-list'),
+            padding: pad,
+            itemCount: trucks.length,
+            separatorBuilder: (_, _) => SizedBox(height: dims.cardGap),
+            itemBuilder: (_, i) => card(i),
+          );
+        },
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Same breakpoint WebAppShell already uses for its own desktop-sidebar-
+    // vs-mobile-body split — above it the list + permanent detail pane sit
+    // side by side; below it, tapping a truck pushes a full-screen
+    // _GarageVehicleDetailScreen (unchanged navigation).
+    final width = MediaQuery.of(context).size.width;
+    final isWide = width > WebAppShell.desktopBreakpoint;
+    final truckList = _cards(isWide, width);
+    if (!isWide) return truckList;
 
     return Row(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SizedBox(width: 210, child: truckList),
+        SizedBox(width: 380, child: truckList),
         const VerticalDivider(width: 1),
         Expanded(
           child: _selectedTruck == null
-              ? const Center(
-                  child: Text('Select a truck to view service status.'),
-                )
+              ? const GarageInlineMessage(text: 'Select a truck to view service status.', icon: Icons.touch_app_outlined)
               : FutureBuilder<GarageVehicleStatus?>(
                   future: _statusFuture,
                   builder: (context, snapshot) {
@@ -35933,55 +36340,29 @@ class _GarageTrucksTabState extends State<_GarageTrucksTab> {
                     }
                     if (snapshot.hasError) {
                       return Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Text('GPS unavailable'),
-                            if (kDebugMode) ...[
-                              const SizedBox(height: 4),
-                              Text(
-                                '${snapshot.error}',
-                                style: const TextStyle(fontSize: 11, color: Colors.grey),
-                                textAlign: TextAlign.center,
-                              ),
-                            ],
-                            const SizedBox(height: 8),
-                            ElevatedButton(
-                              onPressed: _refreshStatus,
-                              child: const Text('RETRY'),
-                            ),
-                          ],
+                        child: GarageInlineMessage(
+                          text: kDebugMode ? 'GPS unavailable\n${snapshot.error}' : 'GPS unavailable',
+                          icon: Icons.gps_off,
+                          color: GarageTokens.overdue,
+                          onRetry: _refreshStatus,
                         ),
                       );
                     }
                     final status = snapshot.data;
                     if (status == null) {
                       return Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Text('No GPS data available for this truck.'),
-                            if (kDebugMode) ...[
-                              const SizedBox(height: 4),
-                              const Text(
-                                'Check gpsDeviceId matches a Traccar device '
-                                'Identifier exactly (see console: [TRACCAR] '
-                                'fetchStatus...)',
-                                style: TextStyle(fontSize: 11, color: Colors.grey),
-                                textAlign: TextAlign.center,
-                              ),
-                            ],
-                            const SizedBox(height: 8),
-                            ElevatedButton(
-                              onPressed: _refreshStatus,
-                              child: const Text('RETRY'),
-                            ),
-                          ],
+                        child: GarageInlineMessage(
+                          text: 'No GPS data available for this truck.'
+                              '${kDebugMode ? '\nCheck gpsDeviceId matches a Traccar device Identifier exactly (see console: [TRACCAR] fetchStatus...)' : ''}',
+                          icon: Icons.gps_off,
+                          onRetry: _refreshStatus,
                         ),
                       );
                     }
-                    return _GarageVehicleDetailBody(
+                    return GarageVehicleDetailBody(
+                      key: ValueKey('garage-detail-${status.vehicleNumber}'),
                       status: status,
+                      userName: widget.userName,
                       onLogService: () => _showLogServiceDialog(status),
                     );
                   },
@@ -36190,8 +36571,10 @@ class _GarageBikesTabState extends State<_GarageBikesTab> {
                         ),
                       );
                     }
-                    return _GarageVehicleDetailBody(
+                    return GarageVehicleDetailBody(
+                      key: ValueKey('garage-detail-${status.vehicleNumber}'),
                       status: status,
+                      userName: widget.userName,
                       onLogService: () => _showLogServiceDialog(status),
                     );
                   },
@@ -63806,47 +64189,6 @@ Future<({bool qualifies, List<ServiceAlert> alerts, bool hasPartialData, bool ca
     hasPartialData: data.hasPartialData,
     canDoService: hasServiceDo,
   );
-}
-
-// Small SERVICE: <severity> chip for one vehicle's row in any list (Garage
-// trucks, vehicle pickers) — reuses whichever already-fetched
-// _loadAlertsForCurrentUser() future the parent screen fetched once for
-// its whole list, never issuing its own Firestore read. Renders nothing
-// while loading, on error, or when the vehicle has no outstanding
-// serviceDue alert (green).
-class _ServiceDueRowChip extends StatelessWidget {
-  final Future<({bool qualifies, List<ServiceAlert> alerts, bool hasPartialData, bool canDoService})>
-      alertsFuture;
-  final String vehicleNumber;
-  const _ServiceDueRowChip({required this.alertsFuture, required this.vehicleNumber});
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder(
-      future: alertsFuture,
-      builder: (context, snap) {
-        if (snap.connectionState != ConnectionState.done || snap.data == null) {
-          return const SizedBox.shrink();
-        }
-        final alert = worstServiceDueAlertFor(snap.data!.alerts, vehicleNumber);
-        if (alert == null) return const SizedBox.shrink();
-        final color = _serviceAlertSeverityColor(alert.severity);
-        final label = _serviceAlertSeverityLabel(alert.severity);
-        return Container(
-          margin: const EdgeInsets.only(top: 4),
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-          decoration: BoxDecoration(
-            color: color.withOpacity(0.15),
-            borderRadius: BorderRadius.circular(AppRadius.chip),
-          ),
-          child: Text(
-            'SERVICE: $label',
-            style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.bold),
-          ),
-        );
-      },
-    );
-  }
 }
 
 // Bell icon + red count badge — shown in the app bar of every screen whose

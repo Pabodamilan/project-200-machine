@@ -794,3 +794,217 @@ class AppPageScaffold extends StatelessWidget {
     );
   }
 }
+
+// ---------------- GARAGE DESIGN TOKENS ----------------
+// Semantic service-health colours + the dark "workshop" panels (hero,
+// Vehicle Meter cluster). Every *text* colour here meets WCAG AA (>= 4.5:1)
+// on the surface it is used on: fg on white / its own bg, heroText /
+// heroMuted on heroBg. The brighter `*Fill` colours are for rings, bars and
+// dots only (non-text, >= 3:1).
+enum GarageHealth { ok, dueSoon, overdue, awaiting, unknown }
+
+class GarageTokens {
+  GarageTokens._();
+
+  // Status text (AA on white and on the matching *Bg).
+  static const Color ok = Color(0xFF15803D); // 5.0:1
+  static const Color dueSoon = Color(0xFFB45309); // 5.0:1
+  static const Color overdue = Color(0xFFB91C1C); // 6.5:1
+  static const Color awaiting = Color(0xFF1D4ED8); // 6.7:1
+  static const Color unknown = Color(0xFF475569); // 7.6:1
+  // Status fills (rings, bars, dots, glow).
+  static const Color okFill = Color(0xFF22C55E);
+  static const Color dueSoonFill = Color(0xFFF59E0B);
+  static const Color overdueFill = Color(0xFFEF4444);
+  static const Color awaitingFill = Color(0xFF3B82F6);
+  static const Color unknownFill = Color(0xFF94A3B8);
+  // Light tints behind status chips.
+  static const Color okBg = Color(0xFFE8F7EE);
+  static const Color dueSoonBg = Color(0xFFFFF4DD);
+  static const Color overdueBg = Color(0xFFFDECEC);
+  static const Color awaitingBg = Color(0xFFE8EFFE);
+  static const Color unknownBg = Color(0xFFF1F5F9);
+
+  // Dark workshop panels.
+  static const Color heroBg = Color(0xFF0B1220);
+  static const Color heroPanel = Color(0xFF111A2E);
+  static const Color heroRoad = Color(0xFF1E293B);
+  static const Color heroGlow = Color(0xFF38BDF8);
+  static const Color heroText = Color(0xFFE2E8F0); // 14.9:1 on heroBg
+  static const Color heroMuted = Color(0xFF94A3B8); // 7.0:1 on heroBg
+
+  // Light surfaces.
+  static const Color surface = Color(0xFFFFFFFF);
+  static const Color surfaceAlt = Color(0xFFF8FAFC);
+  static const Color surfaceBorder = Color(0xFFE2E8F0);
+
+  // Spacing / radii / elevation.
+  static const double s8 = 8, s12 = 12, s16 = 16, s24 = 24;
+  static const double radiusCard = 16, radiusPanel = 20, radiusChip = 999;
+  static const double elevationCard = 1, elevationHover = 6;
+
+  // Motion.
+  static const Duration fast = Duration(milliseconds: 200);
+  static const Duration normal = Duration(milliseconds: 300);
+  static const Duration slow = Duration(milliseconds: 500);
+  static const Curve curve = Curves.easeOutCubic;
+
+  // Reduced motion (MediaQuery.disableAnimations) -> Duration.zero.
+  static bool motion(BuildContext context) => !(MediaQuery.maybeOf(context)?.disableAnimations ?? false);
+  static Duration dur(BuildContext context, Duration d) => motion(context) ? d : Duration.zero;
+
+  static Color fg(GarageHealth h) => switch (h) {
+        GarageHealth.ok => ok,
+        GarageHealth.dueSoon => dueSoon,
+        GarageHealth.overdue => overdue,
+        GarageHealth.awaiting => awaiting,
+        GarageHealth.unknown => unknown,
+      };
+  static Color fill(GarageHealth h) => switch (h) {
+        GarageHealth.ok => okFill,
+        GarageHealth.dueSoon => dueSoonFill,
+        GarageHealth.overdue => overdueFill,
+        GarageHealth.awaiting => awaitingFill,
+        GarageHealth.unknown => unknownFill,
+      };
+  static Color bg(GarageHealth h) => switch (h) {
+        GarageHealth.ok => okBg,
+        GarageHealth.dueSoon => dueSoonBg,
+        GarageHealth.overdue => overdueBg,
+        GarageHealth.awaiting => awaitingBg,
+        GarageHealth.unknown => unknownBg,
+      };
+  static String label(GarageHealth h) => switch (h) {
+        GarageHealth.ok => 'OK',
+        GarageHealth.dueSoon => 'Due soon',
+        GarageHealth.overdue => 'Overdue',
+        GarageHealth.awaiting => 'Awaiting approval',
+        GarageHealth.unknown => 'Unknown',
+      };
+}
+
+// ---------------- GARAGE DENSITY ----------------
+// Every Garage widget takes a `density` (default kGarageDensity) and reads
+// its sizes from GarageDims.of(density). Flip this ONE constant to go back
+// to the roomier first redesign.
+enum GarageDensity { compact, comfortable }
+
+const GarageDensity kGarageDensity = GarageDensity.compact;
+
+class GarageDims {
+  // Hero.
+  final double heroPhone, heroWide, ringPhone, ringWide, legendPhone, legendWide;
+  // Below this screen height the hero is the slim strip.
+  final double stripBelowHeight, stripRing;
+  // Truck cards.
+  final double cardPadV, cardPadH, cardRing, cardRingStroke, cardTitle, chipFont, cardGap, cardOdometer, cardExtent;
+  // Detail.
+  final double digitHeight, clusterPad, gaugeW, gaugeH, kmhFont, actionHeight, actionTap, actionIcon, actionFont,
+      tabsHeight, stickyExtent, sectionPad, sectionGap, titleFont, nextRowPadV;
+  const GarageDims({
+    required this.heroPhone,
+    required this.heroWide,
+    required this.ringPhone,
+    required this.ringWide,
+    required this.legendPhone,
+    required this.legendWide,
+    required this.stripBelowHeight,
+    required this.stripRing,
+    required this.cardPadV,
+    required this.cardPadH,
+    required this.cardRing,
+    required this.cardRingStroke,
+    required this.cardTitle,
+    required this.chipFont,
+    required this.cardGap,
+    required this.cardOdometer,
+    required this.cardExtent,
+    required this.digitHeight,
+    required this.clusterPad,
+    required this.gaugeW,
+    required this.gaugeH,
+    required this.kmhFont,
+    required this.actionHeight,
+    required this.actionTap,
+    required this.actionIcon,
+    required this.actionFont,
+    required this.tabsHeight,
+    required this.stickyExtent,
+    required this.sectionPad,
+    required this.sectionGap,
+    required this.titleFont,
+    required this.nextRowPadV,
+  });
+
+  static const compact = GarageDims(
+    heroPhone: 132,
+    heroWide: 172,
+    ringPhone: 68,
+    ringWide: 96,
+    legendPhone: 10.5,
+    legendWide: 12,
+    stripBelowHeight: 720,
+    stripRing: 40,
+    cardPadV: 8,
+    cardPadH: 10,
+    cardRing: 34,
+    cardRingStroke: 4,
+    cardTitle: 15,
+    chipFont: 11,
+    cardGap: 6,
+    cardOdometer: 15,
+    cardExtent: 64,
+    digitHeight: 30,
+    clusterPad: 12,
+    gaugeW: 64,
+    gaugeH: 46,
+    kmhFont: 24,
+    actionHeight: 36,
+    actionTap: 40,
+    actionIcon: 18,
+    actionFont: 12,
+    tabsHeight: 36,
+    stickyExtent: 92,
+    sectionPad: 12,
+    sectionGap: 8,
+    titleFont: 17,
+    nextRowPadV: 6,
+  );
+
+  static const comfortable = GarageDims(
+    heroPhone: 190,
+    heroWide: 240,
+    ringPhone: 96,
+    ringWide: 132,
+    legendPhone: 11,
+    legendWide: 13,
+    stripBelowHeight: 560,
+    stripRing: 48,
+    cardPadV: 12,
+    cardPadH: 12,
+    cardRing: 44,
+    cardRingStroke: 5,
+    cardTitle: 15,
+    chipFont: 10.5,
+    cardGap: 8,
+    cardOdometer: 20,
+    cardExtent: 112,
+    digitHeight: 38,
+    clusterPad: 16,
+    gaugeW: 86,
+    gaugeH: 62,
+    kmhFont: 30,
+    actionHeight: 40,
+    actionTap: 40,
+    actionIcon: 18,
+    actionFont: 14,
+    tabsHeight: 40,
+    stickyExtent: 100,
+    sectionPad: 16,
+    sectionGap: 12,
+    titleFont: 20,
+    nextRowPadV: 8,
+  );
+
+  static GarageDims of(GarageDensity d) => d == GarageDensity.compact ? compact : comfortable;
+}
