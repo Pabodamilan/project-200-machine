@@ -20,7 +20,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart'
-    show kIsWeb, kDebugMode, mapEquals, compute, visibleForTesting;
+    show kIsWeb, kDebugMode, mapEquals, compute, visibleForTesting, defaultTargetPlatform;
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -73,6 +73,7 @@ import 'service_details.dart' show ServiceDetailsScreen;
 import 'vehicle_meter_logic.dart';
 import 'vehicle_meter_widgets.dart' show VehicleMeterCluster, VehicleNextServices, offerRaiseVehicleMeter;
 import 'garage_ui.dart';
+import 'form_guard.dart';
 
 // Forces every keystroke to uppercase, cursor position preserved — applied
 // via `inputFormatters` (not `onChanged`, which only reacts after Flutter's
@@ -21695,6 +21696,8 @@ class FuelEntryScreen extends StatefulWidget {
   final FuelGpsKmFetcher? gpsKmOverride;
   final DateTime Function()? nowOverride;
   final String? billPhotoOverride;
+  // Test seam: replaces ImagePicker().retrieveLostData() (Android).
+  final Future<Uint8List?> Function()? lostPhotoLoader;
   const FuelEntryScreen({
     super.key,
     required this.supervisorName,
@@ -21703,6 +21706,7 @@ class FuelEntryScreen extends StatefulWidget {
     this.gpsKmOverride,
     this.nowOverride,
     this.billPhotoOverride,
+    this.lostPhotoLoader,
   });
 
   @override
@@ -21752,19 +21756,100 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
   bool get _gpsStale =>
       _gps == null || isGpsKmStale(_gps!, now: _now, previousFillKm: _lastFill?.kmAtFill);
 
+  // One stations stream for the screen's lifetime (it used to be created
+  // inside build(), so every setState re-subscribed it and the station
+  // picker flashed to a spinner).
+  late final Stream<QuerySnapshot> _stationsStream = _db.collection('fuel_stations').snapshots();
+
+  // ---- unsaved-entry safety ----
+  // Draft of the typed fields + bill photo: survives Android killing the
+  // app while the camera is open; cleared on save or a confirmed discard.
+  late final DraftSaver _draft = DraftSaver(
+    form: 'fuel_entry',
+    owner: widget.currentUidOverride ?? FirebaseAuth.instance.currentUser?.uid ?? 'anon',
+    read: () => {
+      'stationId': _selectedStationId,
+      'stationName': _selectedStationName,
+      'truck': _truckNumberController.text,
+      'liters': _litersController.text,
+      'amount': _amountController.text,
+      'bill': _billNumberController.text,
+      'photo': _billPhotoBase64,
+    },
+  );
+  bool _draftRestored = false;
+
+  bool get _isDirty =>
+      _truckNumberController.text.trim().isNotEmpty ||
+      _litersController.text.trim().isNotEmpty ||
+      _amountController.text.trim().isNotEmpty ||
+      _billNumberController.text.trim().isNotEmpty ||
+      _selectedStationId != null ||
+      _billPhotoBase64 != null;
+
   @override
   void initState() {
     super.initState();
+    for (final c in [_truckNumberController, _litersController, _amountController, _billNumberController]) {
+      c.addListener(_draft.schedule);
+    }
+    _restoreDraftThenLostPhoto();
     _loadVoucherSection();
   }
 
   @override
   void dispose() {
+    _draft.dispose();
+    _truckNumberController.dispose();
+    _litersController.dispose();
+    _amountController.dispose();
+    _billNumberController.dispose();
     _manualKmController.dispose();
     _fillNoteController.dispose();
     _kmSub?.cancel();
     super.dispose();
   }
+
+  Future<void> _restoreDraftThenLostPhoto() async {
+    final d = await FormDraftStore.load(_draft.form, _draft.owner);
+    if (d != null && mounted && !_isDirty) {
+      _truckNumberController.text = (d['truck'] ?? '').toString();
+      _litersController.text = (d['liters'] ?? '').toString();
+      _amountController.text = (d['amount'] ?? '').toString();
+      _billNumberController.text = (d['bill'] ?? '').toString();
+      setState(() {
+        _selectedStationId = d['stationId'] as String?;
+        _selectedStationName = d['stationName'] as String?;
+        _billPhotoBase64 ??= d['photo'] as String?;
+        _draftRestored = true;
+      });
+    }
+    // The camera result Android delivers after recreating the app.
+    try {
+      final bytes = await (widget.lostPhotoLoader ?? _retrieveLostPhoto)();
+      if (bytes != null && mounted) {
+        final b64 = base64Encode(bytes);
+        if (b64.length <= 700000) {
+          setState(() {
+            _billPhotoBase64 = b64;
+            _draftRestored = true;
+          });
+          await _draft.flush();
+        }
+      }
+    } catch (e) {
+      debugPrint('FuelEntryScreen: lost photo recovery: $e');
+    }
+  }
+
+  static Future<Uint8List?> _retrieveLostPhoto() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return null;
+    final r = await ImagePicker().retrieveLostData();
+    if (r.isEmpty || r.file == null) return null;
+    return r.file!.readAsBytes();
+  }
+
+  Future<void> _discardDraft() => _draft.clear();
 
   Future<void> _loadVoucherSection() async {
     try {
@@ -21930,6 +22015,9 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
 
   Future<void> _capturePhoto() async {
     try {
+      // Android may kill the app while the camera is open: keep what was
+      // typed so it comes back (see _restoreDraftThenLostPhoto).
+      await _draft.flush();
       final picker = ImagePicker();
       final pickedFile = await picker.pickImage(
         source: ImageSource.camera,
@@ -21952,6 +22040,7 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
       }
 
       setState(() => _billPhotoBase64 = base64String);
+      _draft.schedule();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -22057,11 +22146,13 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
       _litersController.clear();
       _amountController.clear();
       _billNumberController.clear();
+      unawaited(_draft.clear());
 
       setState(() {
         _selectedStationId = null;
         _selectedStationName = null;
         _billPhotoBase64 = null;
+        _draftRestored = false;
         _isSubmitting = false;
         _pickedTruck = null;
         _lastFill = null;
@@ -22240,7 +22331,13 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
   Widget build(BuildContext context) {
     final isDesktop = MediaQuery.of(context).size.width > 700;
 
-    return Scaffold(
+    // Back (button / gesture) asks before throwing away a typed entry.
+    return UnsavedChangesGuard(
+      isDirty: () => _isDirty,
+      onDiscard: _discardDraft,
+      exitAppWhenRoot: true,
+      child: Scaffold(
+      key: const ValueKey('fuel-entry-screen'),
       body: Container(
         decoration: const BoxDecoration(gradient: AppTheme.mainGradient),
         child: SafeArea(
@@ -22252,7 +22349,13 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                   children: [
                     IconButton(
                       icon: const Icon(Icons.arrow_back, color: Colors.white),
-                      onPressed: () {
+                      key: const ValueKey('fuel-entry-back'),
+                      onPressed: () async {
+                        if (_isDirty) {
+                          if (!await confirmDiscardChanges(context)) return;
+                          await _discardDraft();
+                        }
+                        if (!context.mounted) return;
                         // Hosted as SupervisorHome's root there is nothing
                         // to pop — go back to the chooser instead.
                         final scope = SupervisorSwitchScope.maybeOf(context);
@@ -22315,9 +22418,7 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                             ),
                             const SizedBox(height: 8),
                             StreamBuilder<QuerySnapshot>(
-                              stream: _db
-                                  .collection('fuel_stations')
-                                  .snapshots(),
+                              stream: _stationsStream,
                               builder: (context, snapshot) {
                                 if (!snapshot.hasData) {
                                   return const Padding(
@@ -22363,6 +22464,7 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                                       _selectedStationId = val;
                                       _selectedStationName = data['name'];
                                     });
+                                    _draft.schedule();
                                   },
                                 );
                               },
@@ -22486,6 +22588,15 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
                                   label: const Text('Retake Photo'),
                                 ),
                               ),
+                            if (_draftRestored)
+                              Padding(
+                                key: const ValueKey('fuel-draft-restored'),
+                                padding: const EdgeInsets.only(top: 8),
+                                child: Text(
+                                  'Your unsaved entry was restored.',
+                                  style: TextStyle(color: Colors.green[800], fontSize: 12.5, fontWeight: FontWeight.w600),
+                                ),
+                              ),
                             if (_errorText.isNotEmpty)
                               Padding(
                                 padding: const EdgeInsets.only(
@@ -22518,6 +22629,7 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
           ),
         ),
       ),
+    ),
     );
   }
 }
@@ -22525,7 +22637,10 @@ class _FuelEntryScreenState extends State<FuelEntryScreen> {
 // ---------------- SUPERVISOR SCREEN ----------------
 class SupervisorScreen extends StatefulWidget {
   final String name;
-  const SupervisorScreen({super.key, required this.name});
+  // Test seams — production passes neither.
+  final FirebaseFirestore? firestoreOverride;
+  final String? currentUidOverride;
+  const SupervisorScreen({super.key, required this.name, this.firestoreOverride, this.currentUidOverride});
 
   @override
   State<SupervisorScreen> createState() => _SupervisorScreenState();
@@ -22554,18 +22669,22 @@ class _SupervisorScreenState extends State<SupervisorScreen> {
       final dateString =
           "${today.year}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}";
 
-      final existing = await FirebaseFirestore.instance
+      final existing = await (widget.firestoreOverride ?? FirebaseFirestore.instance)
           .collection('daily_sessions')
           .where(
             'supervisorUid',
-            isEqualTo: FirebaseAuth.instance.currentUser!.uid,
+            isEqualTo: widget.currentUidOverride ?? FirebaseAuth.instance.currentUser!.uid,
           )
           .where('date', isEqualTo: dateString)
           .where('status', isEqualTo: 'active')
           .limit(1)
           .get();
 
-      if (existing.docs.isNotEmpty && mounted) {
+      // Only while THIS screen is the one in front: pushReplacement
+      // replaces the navigator's TOP route, so if anything was opened on
+      // top meanwhile (a form, a dialog) it used to be replaced — the
+      // supervisor's open entry was thrown away ("the screen went back").
+      if (existing.docs.isNotEmpty && mounted && (ModalRoute.of(context)?.isCurrent ?? true)) {
         final data = existing.docs.first.data();
         Navigator.pushReplacement(
           context,
@@ -22596,9 +22715,9 @@ class _SupervisorScreenState extends State<SupervisorScreen> {
   // stays fully editable, unchanged from before.
   Future<void> _prefillAssignedSite() async {
     try {
-      final uid = FirebaseAuth.instance.currentUser?.uid;
+      final uid = widget.currentUidOverride ?? FirebaseAuth.instance.currentUser?.uid;
       if (uid == null) return;
-      final query = await FirebaseFirestore.instance
+      final query = await (widget.firestoreOverride ?? FirebaseFirestore.instance)
           .collection('sites')
           .where('assignedSupervisorUid', isEqualTo: uid)
           .limit(1)
@@ -22805,7 +22924,7 @@ class _SupervisorScreenState extends State<SupervisorScreen> {
                     ),
                     Expanded(
                       child: StreamBuilder<QuerySnapshot>(
-                        stream: ReferenceCollectionCache.stream('sites'),
+                        stream: ReferenceCollectionCache.stream('sites', db: widget.firestoreOverride),
                         builder: (context, snapshot) {
                           if (!snapshot.hasData) {
                             return const Center(
@@ -22948,7 +23067,7 @@ class _SupervisorScreenState extends State<SupervisorScreen> {
                                   ),
                                   const SizedBox(height: 8),
                                   StreamBuilder<QuerySnapshot>(
-                                    stream: ReferenceCollectionCache.stream('machines'),
+                                    stream: ReferenceCollectionCache.stream('machines', db: widget.firestoreOverride),
                                     builder: (context, snapshot) {
                                       if (!snapshot.hasData) {
                                         return const CircularProgressIndicator();
@@ -23458,7 +23577,11 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
 
     showDialog(
       context: context,
-      builder: (dialogContext) => AlertDialog(
+      // Entry step: an outside tap must not throw the typed data away.
+      barrierDismissible: false,
+      builder: (dialogContext) => UnsavedChangesGuard(
+        isDirty: () => true,
+        child: AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: const Text('Select Category to Complete Loading'),
         content: SizedBox(
@@ -23505,6 +23628,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
           ),
         ],
       ),
+      ),
     );
   }
 
@@ -23525,7 +23649,11 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
     String? errorText;
     showDialog(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
+      // Entry step: an outside tap must not throw the typed data away.
+      barrierDismissible: false,
+      builder: (dialogContext) => UnsavedChangesGuard(
+        isDirty: () => true,
+        child: StatefulBuilder(
         builder: (dialogContext, setDialogState) => AlertDialog(
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
@@ -23569,6 +23697,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
           ],
         ),
       ),
+      ),
     );
   }
 
@@ -23589,7 +23718,11 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
     String selectedLoadType = 'company';
     showDialog(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
+      // Entry step: an outside tap must not throw the typed data away.
+      barrierDismissible: false,
+      builder: (dialogContext) => UnsavedChangesGuard(
+        isDirty: () => true,
+        child: StatefulBuilder(
         builder: (dialogContext, setDialogState) => AlertDialog(
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
@@ -23678,6 +23811,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
           ],
         ),
       ),
+      ),
     );
   }
 
@@ -23702,7 +23836,11 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
     String? errorText;
     showDialog(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
+      // Entry step: an outside tap must not throw the typed data away.
+      barrierDismissible: false,
+      builder: (dialogContext) => UnsavedChangesGuard(
+        isDirty: () => true,
+        child: StatefulBuilder(
         builder: (dialogContext, setDialogState) => AlertDialog(
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
@@ -23769,6 +23907,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
             ),
           ],
         ),
+      ),
       ),
     );
   }
@@ -24146,6 +24285,8 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
   void _showNewWorkDialog() {
     showDialog(
       context: context,
+      // Entry step: an outside tap must not throw the typed data away.
+      barrierDismissible: false,
       builder: (_) => NewWorkDialog(
         loadingCategories: _loadingCategories,
         otherCategories: _otherCategories,
@@ -24243,7 +24384,11 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
     final endMeterController = TextEditingController();
     showDialog(
       context: context,
-      builder: (_) => AlertDialog(
+      // Entry step: an outside tap must not throw the typed data away.
+      barrierDismissible: false,
+      builder: (_) => UnsavedChangesGuard(
+        isDirty: () => endMeterController.text.trim().isNotEmpty,
+        child: AlertDialog(
         title: const Text('End Day'),
         content: TextField(
           controller: endMeterController,
@@ -24380,6 +24525,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
             child: const Text('END DAY', style: TextStyle(color: Colors.white)),
           ),
         ],
+      ),
       ),
     );
   }
@@ -24942,6 +25088,29 @@ class NewWorkDialog extends StatefulWidget {
 }
 
 class _NewWorkDialogState extends State<NewWorkDialog> {
+  // Created ONCE for the dialog (they used to be created inside build(), so
+  // every setState — picking a category, load type, distance lookup —
+  // re-ran a query, re-subscribed both streams and flashed the operator
+  // picker to a spinner).
+  late final Stream<QuerySnapshot> _pastDriversStream = FirebaseFirestore.instance
+      .collectionGroup('work_records')
+      .where('truckDriverName', isNotEqualTo: null)
+      .limit(50)
+      .snapshots();
+  late final Stream<QuerySnapshot> _operatorsStream =
+      FirebaseFirestore.instance.collection('users').where('canOperateMachine', isEqualTo: true).snapshots();
+
+  // Anything typed / picked that would be lost by closing.
+  bool get _isDirty =>
+      _selectedCategory != null ||
+      _selectedTruckNumber != null ||
+      _selectedUnloadingSiteName != null ||
+      _selectedOperatorUid != null ||
+      _truckDriverController.text.trim().isNotEmpty ||
+      _cubeController.text.trim().isNotEmpty ||
+      _billNumberController.text.trim().isNotEmpty ||
+      _distanceController.text.trim().isNotEmpty;
+
   String? _selectedCategory;
   String? _selectedUnloadingSiteId;
   String? _selectedUnloadingSiteName;
@@ -25255,7 +25424,12 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
+    // Back asks before discarding what was entered (the dialog is also
+    // opened non-dismissible, so an outside tap can't lose it).
+    return UnsavedChangesGuard(
+      isDirty: () => _isDirty,
+      child: AlertDialog(
+      key: const ValueKey('new-work-dialog'),
       title: const Text('Start New Work'),
       content: SingleChildScrollView(
         child: Column(
@@ -25507,20 +25681,10 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
                   ),
                 ),
               const SizedBox(height: 12),
-              FutureBuilder<QuerySnapshot>(
-                future: FirebaseFirestore.instance
-                    .collection('daily_sessions')
-                    .doc('_dummy_')
-                    .collection('work_records')
-                    .limit(1)
-                    .get(),
-                builder: (context, _) {
+              Builder(
+                builder: (context) {
                   return StreamBuilder<QuerySnapshot>(
-                    stream: FirebaseFirestore.instance
-                        .collectionGroup('work_records')
-                        .where('truckDriverName', isNotEqualTo: null)
-                        .limit(50)
-                        .snapshots(),
+                    stream: _pastDriversStream,
                     builder: (context, snapshot) {
                       final Set<String> pastNames = {};
                       if (snapshot.hasData) {
@@ -25547,7 +25711,11 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
                         },
                         fieldViewBuilder:
                             (context, controller, focusNode, onSubmit) {
-                              controller.text = _truckDriverController.text;
+                              // Sync only when they differ: assigning on
+                              // every build reset the cursor while typing.
+                              if (controller.text != _truckDriverController.text) {
+                                controller.text = _truckDriverController.text;
+                              }
                               return TextField(
                                 controller: controller,
                                 focusNode: focusNode,
@@ -25587,10 +25755,7 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
               ),
               const SizedBox(height: 8),
               StreamBuilder<QuerySnapshot>(
-                stream: FirebaseFirestore.instance
-                    .collection('users')
-                    .where('canOperateMachine', isEqualTo: true)
-                    .snapshots(),
+                stream: _operatorsStream,
                 builder: (context, snapshot) {
                   if (!snapshot.hasData)
                     return const CircularProgressIndicator();
@@ -25649,6 +25814,7 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
           child: const Text('START', style: TextStyle(color: Colors.white)),
         ),
       ],
+    ),
     );
   }
 }
@@ -84968,3 +85134,19 @@ class LoginFormCard extends StatelessWidget {
     );
   }
 }
+// ---- Text found typed at the end of this file (not code). Kept verbatim as
+// ---- comments so the app compiles; delete this block if it is not needed.
+// // super addmin */
+// add cluster //
+// {{
+//   admin 
+// add flutter instruc}main 
+// input add 
+// input delete 
+// add mask main ft3 input main
+// add clos {man in dart fluter doker 
+// 
+// input detail 
+// cloaser in main dart 
+//  in the half in system d
+//  < main }}
