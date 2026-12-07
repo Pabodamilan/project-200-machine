@@ -179,6 +179,9 @@ void main() {
       await tester.scrollUntilVisible(summary, 200, scrollable: find.byType(Scrollable).last);
       expect(find.descendant(of: summary, matching: find.text('Sites: Kelani Yard')), findsOneWidget);
 
+      // Narrow screens: the row's action buttons scroll sideways.
+      await tester.ensureVisible(find.byKey(const ValueKey('manage-users-edit-unloading-sites-uidUnload')));
+      await settle(tester, 2);
       await tester.tap(find.byKey(const ValueKey('manage-users-edit-unloading-sites-uidUnload')));
       await settle(tester, 4);
       // Unloading-capable sites by name; loading-only excluded.

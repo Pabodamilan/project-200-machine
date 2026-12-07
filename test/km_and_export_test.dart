@@ -428,9 +428,13 @@ void main() {
   });
 
   group('who-did-it names', () {
-    test('resolvePersonName: stored name, then directory, else "-"', () {
+    test('resolvePersonName: current directory name, then stored name, else "-"', () {
       const dir = {'u1': 'Tina'};
-      expect(resolvePersonName(storedName: 'Ian', uid: 'u1', namesByUid: dir), 'Ian');
+      // A renamed user: the current name wins over the copy on the record.
+      expect(resolvePersonName(storedName: 'Ian', uid: 'u1', namesByUid: dir), 'Tina');
+      // Unknown uid / no uid: the stored copy.
+      expect(resolvePersonName(storedName: 'Ian', uid: 'u9', namesByUid: dir), 'Ian');
+      expect(resolvePersonName(storedName: 'Ian', namesByUid: dir), 'Ian');
       expect(resolvePersonName(uid: 'u1', namesByUid: dir), 'Tina');
       expect(resolvePersonName(uid: 'u2', namesByUid: dir), '-');
       expect(resolvePersonName(storedName: '  ', uid: null), '-');

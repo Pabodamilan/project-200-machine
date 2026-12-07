@@ -117,6 +117,8 @@ class FuelVoucher {
   final String status; // active | closed | void
   final String note;
   final String createdByName;
+  // Who created it (uid): the name shown is the CURRENT users/{uid} name.
+  final String createdByUid;
   const FuelVoucher({
     required this.id,
     required this.voucherNo,
@@ -127,6 +129,7 @@ class FuelVoucher {
     this.status = 'active',
     this.note = '',
     this.createdByName = '',
+    this.createdByUid = '',
   });
 
   factory FuelVoucher.fromMap(String id, Map<String, dynamic> d) => FuelVoucher(
@@ -139,6 +142,7 @@ class FuelVoucher {
         status: (d['status'] ?? 'active').toString(),
         note: (d['note'] ?? '').toString(),
         createdByName: (d['createdByName'] ?? '').toString(),
+        createdByUid: (d['createdByUid'] ?? '').toString(),
       );
 
   bool get isActive => status == 'active';
@@ -161,6 +165,7 @@ class FuelFill {
   final DateTime filledAt;
   final String status; // ok | void
   final String enteredByName;
+  final String enteredByUid;
   final String note;
   final String voidReason;
   const FuelFill({
@@ -179,6 +184,7 @@ class FuelFill {
     required this.filledAt,
     this.status = 'ok',
     this.enteredByName = '',
+    this.enteredByUid = '',
     this.note = '',
     this.voidReason = '',
   });
@@ -199,6 +205,7 @@ class FuelFill {
         filledAt: _date(d['filledAt']) ?? DateTime.fromMillisecondsSinceEpoch(0),
         status: (d['status'] ?? 'ok').toString(),
         enteredByName: (d['enteredByName'] ?? '').toString(),
+        enteredByUid: (d['enteredByUid'] ?? '').toString(),
         note: (d['note'] ?? '').toString(),
         voidReason: (d['voidReason'] ?? '').toString(),
       );
@@ -274,6 +281,7 @@ class FuelVoucherNote {
   final String? category;
   final double balanceAtNote;
   final String createdByName;
+  final String createdByUid;
   final DateTime? createdAt;
   const FuelVoucherNote({
     required this.id,
@@ -283,6 +291,7 @@ class FuelVoucherNote {
     this.category,
     this.balanceAtNote = 0,
     this.createdByName = '',
+    this.createdByUid = '',
     this.createdAt,
   });
 
@@ -294,6 +303,7 @@ class FuelVoucherNote {
         category: d['category'] as String?,
         balanceAtNote: _num(d['balanceAtNote']),
         createdByName: (d['createdByName'] ?? '').toString(),
+        createdByUid: (d['createdByUid'] ?? '').toString(),
         createdAt: _date(d['createdAt']),
       );
 }

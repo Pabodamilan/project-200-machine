@@ -245,6 +245,9 @@ class _AuthGateState extends State<AuthGate> {
   Future<DocumentSnapshot> _getUserDoc(String uid) {
     if (_cachedUid != uid || _userFuture == null) {
       _cachedUid = uid;
+      // One users listener for the signed-in session: every "who" field
+      // in the app shows the CURRENT users/{uid}.name (displayNameFor).
+      UserDirectory.startDefault();
       _userFuture = FirebaseFirestore.instance
           .collection('users')
           .doc(uid)
@@ -3023,6 +3026,213 @@ class _AddUserScreenState extends State<AddUserScreen> {
 }
 
 // ---------------- MANAGE USERS SCREEN ----------------
+// ---- Edit a user's name (admin / owner) ----
+const Duration kUserSearchDebounce = Duration(milliseconds: 150);
+const int kUserNameMin = 2;
+const int kUserNameMax = 60;
+
+String? validateUserName(String raw) {
+  final v = raw.trim();
+  if (v.isEmpty) return 'Name is required.';
+  if (v.length < kUserNameMin) return 'At least $kUserNameMin characters.';
+  if (v.length > kUserNameMax) return 'At most $kUserNameMax characters.';
+  return null;
+}
+
+// Another user already has this name (case / spaces ignored) — a warning
+// only, never a block (two people can share a name).
+bool userNameTaken(String name, Iterable<String> otherNames) {
+  final k = name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+  return otherNames.any((n) => n.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ') == k);
+}
+
+// users/{uid}.name (+ updatedAt / updatedBy) and an append-only
+// users/{uid}/events USER_NAME_CHANGED entry, in one batch. The login
+// email is never touched; nothing else in the app is rewritten — every
+// screen shows the new name through the users directory.
+Future<void> saveUserName({
+  required FirebaseFirestore db,
+  required String userId,
+  required String oldName,
+  required String newName,
+  required String actorUid,
+  required String actorName,
+}) async {
+  final name = newName.trim();
+  final err = validateUserName(name);
+  if (err != null) throw ArgumentError(err);
+  final ref = db.collection('users').doc(userId);
+  final batch = db.batch();
+  batch.update(ref, {
+    'name': name,
+    'updatedAt': FieldValue.serverTimestamp(),
+    'updatedBy': actorUid,
+  });
+  batch.set(ref.collection('events').doc(), {
+    'action': 'USER_NAME_CHANGED',
+    'oldName': oldName,
+    'newName': name,
+    'actorUid': actorUid,
+    'actorName': actorName,
+    'at': FieldValue.serverTimestamp(),
+  });
+  await batch.commit();
+}
+
+Future<bool> showEditUserNameDialog(
+  BuildContext context, {
+  required FirebaseFirestore db,
+  required String userId,
+  required String currentName,
+  required List<String> otherNames,
+  required String actorUid,
+  required String actorName,
+}) async {
+  final saved = await showDialog<bool>(
+    context: context,
+    builder: (_) => _EditUserNameDialog(
+      db: db,
+      userId: userId,
+      currentName: currentName,
+      otherNames: otherNames,
+      actorUid: actorUid,
+      actorName: actorName,
+    ),
+  );
+  if (saved == true && context.mounted) {
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('Name updated.')));
+  }
+  return saved == true;
+}
+
+class _EditUserNameDialog extends StatefulWidget {
+  final FirebaseFirestore db;
+  final String userId;
+  final String currentName;
+  final List<String> otherNames;
+  final String actorUid;
+  final String actorName;
+  const _EditUserNameDialog({
+    required this.db,
+    required this.userId,
+    required this.currentName,
+    required this.otherNames,
+    required this.actorUid,
+    required this.actorName,
+  });
+
+  @override
+  State<_EditUserNameDialog> createState() => _EditUserNameDialogState();
+}
+
+// The controller belongs to this State (created once, disposed with the
+// dialog) so typing never loses text or focus.
+class _EditUserNameDialogState extends State<_EditUserNameDialog> {
+  late final TextEditingController _ctrl = TextEditingController(text: widget.currentName);
+  String? _error;
+  bool _saving = false;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _save() async {
+    final v = validateUserName(_ctrl.text);
+    if (v != null) {
+      setState(() => _error = v);
+      return;
+    }
+    if (_ctrl.text.trim() == widget.currentName.trim()) {
+      Navigator.pop(context, false);
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await saveUserName(
+        db: widget.db,
+        userId: widget.userId,
+        oldName: widget.currentName,
+        newName: _ctrl.text,
+        actorUid: widget.actorUid,
+        actorName: widget.actorName,
+      );
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = e is FirebaseException && e.code == 'permission-denied'
+              ? 'Not allowed: only an admin or owner can rename users.'
+              : 'Could not save: $e';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      key: const ValueKey('edit-user-name-dialog'),
+      title: const Text('Edit name'),
+      scrollable: true,
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 380),
+        child: ValueListenableBuilder<TextEditingValue>(
+          valueListenable: _ctrl,
+          builder: (context, value, _) {
+            final dup = value.text.trim().isNotEmpty &&
+                value.text.trim().toLowerCase() != widget.currentName.trim().toLowerCase() &&
+                userNameTaken(value.text, widget.otherNames);
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  key: const ValueKey('edit-user-name-field'),
+                  controller: _ctrl,
+                  autofocus: true,
+                  maxLength: kUserNameMax,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(labelText: 'Name *'),
+                  onSubmitted: (_) => _save(),
+                ),
+                if (dup)
+                  Text(
+                    'Another user is already called "${value.text.trim()}" — you can still save.',
+                    key: const ValueKey('edit-user-name-duplicate'),
+                    style: const TextStyle(color: Color(0xFFB45309), fontSize: 12),
+                  ),
+                if (_error != null)
+                  Text(_error!,
+                      key: const ValueKey('edit-user-name-error'),
+                      style: const TextStyle(color: Color(0xFFB91C1C), fontSize: 12)),
+                const SizedBox(height: 4),
+                const Text(
+                  'The login email does not change. Every screen shows the new name.',
+                  style: TextStyle(fontSize: 11, color: Colors.grey),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: _saving ? null : () => Navigator.pop(context, false), child: const Text('CANCEL')),
+        FilledButton(
+          key: const ValueKey('edit-user-name-save'),
+          onPressed: _saving ? null : _save,
+          child: const Text('SAVE'),
+        ),
+      ],
+    );
+  }
+}
+
 class ManageUsersScreen extends StatefulWidget {
   // Test-only seam — every existing call site omits this and keeps using
   // the real FirebaseFirestore.instance exactly as before. Added so the
@@ -3037,20 +3247,59 @@ class ManageUsersScreen extends StatefulWidget {
   State<ManageUsersScreen> createState() => _ManageUsersScreenState();
 }
 
+// Typing fix: the users stream used to be created INSIDE build() and the
+// search field lived inside its StreamBuilder, while every keystroke did a
+// setState — so each key re-subscribed the stream, the builder went back to
+// "waiting" (spinner), and the TextField was torn down with its focus. Now:
+// one stream for the screen's lifetime, the search field sits outside the
+// StreamBuilder, and keystrokes only feed a debounced ValueNotifier that
+// rebuilds the list part.
 class _ManageUsersScreenState extends State<ManageUsersScreen> {
   FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
+  String? get _myUid => widget.currentUidOverride ?? FirebaseAuth.instance.currentUser?.uid;
   final TextEditingController _searchController = TextEditingController();
-  String _searchQuery = '';
+  final ValueNotifier<String> _query = ValueNotifier('');
+  Timer? _debounce;
   String _roleFilter = 'ALL';
+  late final Stream<QuerySnapshot> _usersStream = _db.collection('users').snapshots();
+  // Edit name: admin / owner only (same as the users write rule).
+  late final Future<({bool canEditNames, String name})> _me = _loadMe();
+
+  Future<({bool canEditNames, String name})> _loadMe() async {
+    final uid = _myUid;
+    if (uid == null) return (canEditNames: false, name: '');
+    try {
+      final d = (await _db.collection('users').doc(uid).get()).data();
+      final role = d?['role'];
+      return (canEditNames: role == 'admin' || role == 'owner', name: (d?['name'] ?? '').toString());
+    } catch (_) {
+      return (canEditNames: false, name: '');
+    }
+  }
 
   @override
   void dispose() {
+    _debounce?.cancel();
     _searchController.dispose();
+    _query.dispose();
     super.dispose();
   }
 
-  bool _matchesSearch(Map<String, dynamic> data) {
-    final q = _searchQuery.trim().toLowerCase();
+  void _onSearch(String v) {
+    _debounce?.cancel();
+    _debounce = Timer(kUserSearchDebounce, () {
+      if (mounted) _query.value = v;
+    });
+  }
+
+  void _clearSearch() {
+    _debounce?.cancel();
+    _searchController.clear();
+    _query.value = '';
+  }
+
+  bool _matchesSearch(Map<String, dynamic> data, String query) {
+    final q = query.trim().toLowerCase();
     if (q.isEmpty) return true;
     final name = (data['name'] ?? '').toString().toLowerCase();
     final email = (data['email'] ?? '').toString().toLowerCase();
@@ -3081,62 +3330,69 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
         title: const Text('Manage Users'),
         backgroundColor: Colors.blue[800],
       ),
-      body: StreamBuilder<QuerySnapshot>(
-        stream: _db.collection('users').snapshots(),
-        builder: (context, snapshot) {
-          if (snapshot.connectionState == ConnectionState.waiting) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          if (!snapshot.hasData || snapshot.data!.docs.isEmpty) {
-            return const Center(child: Text('No users found.'));
-          }
-
-          final allUsers = snapshot.data!.docs;
-          final roleSet = <String>{};
-          for (final doc in allUsers) {
-            final r = ((doc.data() as Map<String, dynamic>)['role'] ?? '')
-                .toString();
-            if (r.isNotEmpty) roleSet.add(r);
-          }
-          final sortedRoles = roleSet.toList()..sort();
-
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+            child: ValueListenableBuilder<TextEditingValue>(
+              valueListenable: _searchController,
+              builder: (context, value, _) => TextField(
+                key: const ValueKey('manage-users-search'),
+                controller: _searchController,
+                onChanged: _onSearch,
+                decoration: InputDecoration(
+                  hintText: 'SEARCH BY NAME, EMAIL, ROLE',
+                  prefixIcon: const Icon(Icons.search),
+                  suffixIcon: value.text.isEmpty
+                      ? null
+                      : IconButton(icon: const Icon(Icons.clear), onPressed: _clearSearch),
+                  filled: true,
+                  fillColor: Colors.white,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>(
+              stream: _usersStream,
+              builder: (context, snapshot) {
+                if (!snapshot.hasData) {
+                  return snapshot.connectionState == ConnectionState.waiting
+                      ? const Center(child: CircularProgressIndicator())
+                      : const Center(child: Text('No users found.'));
+                }
+                if (snapshot.data!.docs.isEmpty) {
+                  return const Center(child: Text('No users found.'));
+                }
+                final allUsers = snapshot.data!.docs;
+                final roleSet = <String>{};
+                for (final doc in allUsers) {
+                  final r = ((doc.data() as Map<String, dynamic>)['role'] ?? '').toString();
+                  if (r.isNotEmpty) roleSet.add(r);
+                }
+                final sortedRoles = roleSet.toList()..sort();
+                final allNames = [
+                  for (final doc in allUsers)
+                    (id: doc.id, name: ((doc.data() as Map<String, dynamic>)['name'] ?? '').toString()),
+                ];
+                return ValueListenableBuilder<String>(
+                  valueListenable: _query,
+                  builder: (context, query, _) {
           final users = allUsers.where((doc) {
             final data = doc.data() as Map<String, dynamic>;
             if (_roleFilter != 'ALL' &&
                 (data['role'] ?? '').toString() != _roleFilter) {
               return false;
             }
-            return _matchesSearch(data);
+            return _matchesSearch(data, query);
           }).toList();
 
           return Column(
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-                child: TextField(
-                  controller: _searchController,
-                  onChanged: (val) => setState(() => _searchQuery = val),
-                  decoration: InputDecoration(
-                    hintText: 'SEARCH BY NAME, EMAIL, ROLE',
-                    prefixIcon: const Icon(Icons.search),
-                    suffixIcon: _searchQuery.isEmpty
-                        ? null
-                        : IconButton(
-                            icon: const Icon(Icons.clear),
-                            onPressed: () {
-                              _searchController.clear();
-                              setState(() => _searchQuery = '');
-                            },
-                          ),
-                    filled: true,
-                    fillColor: Colors.white,
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(10),
-                      borderSide: BorderSide.none,
-                    ),
-                  ),
-                ),
-              ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
                 child: SizedBox(
@@ -3171,11 +3427,8 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                         title: 'NO USERS FOUND',
                         actionLabel: 'CLEAR SEARCH',
                         onAction: () {
-                          _searchController.clear();
-                          setState(() {
-                            _searchQuery = '';
-                            _roleFilter = 'ALL';
-                          });
+                          _clearSearch();
+                          setState(() => _roleFilter = 'ALL');
                         },
                       )
                     : ListView.builder(
@@ -3195,7 +3448,9 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
               final isSelf = userId == currentUserUid;
               final photoBase64 = data['photoBase64'] as String?;
 
-              return _WebStaggeredFadeIn(
+              return KeyedSubtree(
+                key: ValueKey('manage-users-row-$userId'),
+                child: _WebStaggeredFadeIn(
                 index: index,
                 child: _WebHoverCard(
                   child: Card(
@@ -3210,7 +3465,10 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                             ? Icon(Icons.person, color: roleColor)
                             : null,
                       ),
-                      title: Text(data['name'] ?? 'No name'),
+                      title: Text(
+                        (data['name'] ?? '').toString().trim().isEmpty ? 'No name' : data['name'].toString(),
+                        key: ValueKey('manage-users-name-$userId'),
+                      ),
                       subtitle: role == 'unloading_site'
                           ? Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -3241,9 +3499,42 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                           ),
                         );
                       },
-                      trailing: Row(
+                      // Narrow screens: the action buttons scroll sideways instead of
+                      // overflowing the row (every button is still there).
+                      trailing: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: MediaQuery.sizeOf(context).width < 700 ? MediaQuery.sizeOf(context).width * 0.42 : double.infinity,
+                        ),
+                        child: SingleChildScrollView(
+                        key: ValueKey('manage-users-actions-$userId'),
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          // Edit name: admin / owner only.
+                          FutureBuilder<({bool canEditNames, String name})>(
+                            future: _me,
+                            builder: (context, me) {
+                              if (me.data?.canEditNames != true) return const SizedBox.shrink();
+                              return IconButton(
+                                key: ValueKey('manage-users-edit-name-$userId'),
+                                icon: const Icon(Icons.drive_file_rename_outline),
+                                tooltip: 'Edit name',
+                                onPressed: () => showEditUserNameDialog(
+                                  context,
+                                  db: _db,
+                                  userId: userId,
+                                  currentName: (data['name'] ?? '').toString(),
+                                  otherNames: [
+                                    for (final n in allNames)
+                                      if (n.id != userId) n.name,
+                                  ],
+                                  actorUid: _myUid ?? '',
+                                  actorName: me.data!.name,
+                                ),
+                              );
+                            },
+                          ),
                           if (role == 'supervisor')
                             IconButton(
                               icon: Icon(
@@ -3733,16 +4024,24 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                             ),
                         ],
                       ),
+                      ),
+                      ),
                     ),
                   ),
                 ),
+              ),
               );
             },
           ),
         ),
       ],
           );
-        },
+                  },
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -35506,7 +35805,8 @@ class _UnloadingSiteViewerScreenState
   Widget _receivedCell(QueryDocumentSnapshot doc, Map<String, dynamic> data) {
     final received = data['received'] == true;
     final busy = _marking.containsKey(doc.reference.path);
-    final by = (data['receivedByName'] ?? '').toString();
+    final by = displayNameFor(data['receivedByUid'] as String?, data['receivedByName'] as String?,
+        db: widget.firestoreOverride, fallback: '');
     final caption = received
         ? 'Received ✓ ${data['receivedAt'] is Timestamp ? _formatTime(data['receivedAt']) : ''}'
             '${by.isEmpty ? '' : ' $by'}'
@@ -43280,7 +43580,7 @@ class _RepairEventTimelineState extends State<_RepairEventTimeline> {
                           ],
                         ),
                         Text(
-                          '${data['actorName'] ?? '—'} • '
+                          '${displayNameFor(data['actorUid'] as String?, data['actorName'] as String?, db: widget.firestoreOverride, fallback: '—')} • '
                           '${_repairFormatDateTime(data['at'])}',
                           style: AppText.caption,
                         ),
@@ -46915,7 +47215,13 @@ class _RepairJobDetailScreenState extends State<RepairJobDetailScreen> {
               final m = n as Map<String, dynamic>;
               return Padding(
                 padding: const EdgeInsets.only(bottom: 4),
-                child: Text('${m['text'] ?? ''} — ${m['byName'] ?? ''}', style: AppText.caption),
+                child: UserNameText(
+                  uid: m['by'] as String?,
+                  storedName: m['byName'] as String?,
+                  fallback: '',
+                  prefix: '${m['text'] ?? ''} — ',
+                  style: AppText.caption,
+                ),
               );
             }),
           if (canAct && repairStatus == 'IN_REPAIR')
@@ -63878,17 +64184,23 @@ class ReferenceCollectionCache {
 // live stream any other screen showing users already reuses), never a
 // read per row. If rules deny the users collection the directory is just
 // empty: every uid-only field shows "-" (logged once), nothing is guessed.
+// The CURRENT users/{uid}.name wins (so a renamed user shows their new
+// name everywhere, history included — records are never rewritten); the
+// name copied onto the record is the fallback when the uid is missing /
+// unknown or the users directory is unreadable.
 String resolvePersonName({
   String? storedName,
   String? uid,
   Map<String, String> namesByUid = const {},
+  String fallback = '-',
 }) {
-  final stored = (storedName ?? '').trim();
-  if (stored.isNotEmpty) return stored;
   final id = (uid ?? '').trim();
-  if (id.isEmpty) return '-';
-  final name = (namesByUid[id] ?? '').trim();
-  return name.isEmpty ? '-' : name;
+  if (id.isNotEmpty) {
+    final name = (namesByUid[id] ?? '').trim();
+    if (name.isNotEmpty) return name;
+  }
+  final stored = (storedName ?? '').trim();
+  return stored.isNotEmpty ? stored : fallback;
 }
 
 class UserDirectory {
@@ -63904,15 +64216,36 @@ class UserDirectory {
 
   // One directory (one listener) per Firestore instance — production only
   // ever has the one; tests' FakeFirebaseFirestore instances stay separate.
+  // A directory whose listener was denied (e.g. it started before sign-in)
+  // is rebuilt on the next request instead of staying empty forever.
   static UserDirectory of({FirebaseFirestore? db}) {
     final firestore = db ?? FirebaseFirestore.instance;
-    return _byDb.putIfAbsent(identityHashCode(firestore), () => UserDirectory._(firestore).._listen());
+    final key = identityHashCode(firestore);
+    final existing = _byDb[key];
+    if (existing != null && existing.denied) {
+      existing._sub?.cancel();
+      _byDb.remove(key);
+      final fresh = UserDirectory._(firestore).._listen(forceRefresh: true);
+      _byDb[key] = fresh;
+      if (identical(_default, existing)) _default = fresh;
+      return fresh;
+    }
+    return _byDb.putIfAbsent(key, () => UserDirectory._(firestore).._listen());
   }
+
+  // The signed-in session's directory (production): started by AuthGate.
+  // Screens without a Firestore override resolve names through it; when
+  // it isn't started (tests, signed out) names fall back to stored copies.
+  static UserDirectory? _default;
+  static UserDirectory startDefault() => _default = of();
+
+  // The directory for [db] (tests pass their fake), else the session's.
+  static UserDirectory? lookup({FirebaseFirestore? db}) => db != null ? of(db: db) : _default;
 
   Map<String, String> get namesByUid => _names;
 
-  void _listen() {
-    _sub = ReferenceCollectionCache.stream('users', db: _db).listen(
+  void _listen({bool forceRefresh = false}) {
+    _sub = ReferenceCollectionCache.stream('users', db: _db, forceRefresh: forceRefresh).listen(
       (snap) {
         _names = {
           for (final d in snap.docs)
@@ -63934,8 +64267,8 @@ class UserDirectory {
     );
   }
 
-  String nameOf(String? uid, {String? storedName}) =>
-      resolvePersonName(storedName: storedName, uid: uid, namesByUid: _names);
+  String nameOf(String? uid, {String? storedName, String fallback = '-'}) =>
+      resolvePersonName(storedName: storedName, uid: uid, namesByUid: _names, fallback: fallback);
 
   @visibleForTesting
   static void reset() {
@@ -63943,7 +64276,69 @@ class UserDirectory {
       d._sub?.cancel();
     }
     _byDb.clear();
+    _default = null;
   }
+}
+
+// THE helper for showing / exporting a person: the current users/{uid}
+// name from the one shared directory, else the name stored on the record,
+// else [fallback]. No reads of its own.
+String displayNameFor(String? uid, String? storedName, {FirebaseFirestore? db, String fallback = '-'}) {
+  final dir = UserDirectory.lookup(db: db);
+  if (dir == null) {
+    final stored = (storedName ?? '').trim();
+    return stored.isNotEmpty ? stored : fallback;
+  }
+  return dir.nameOf(uid, storedName: storedName, fallback: fallback);
+}
+
+// Rebuilds [builder] whenever the users directory changes (a rename shows
+// at once). One ValueListenable per use — no reads.
+class UserDirectoryBuilder extends StatelessWidget {
+  final FirebaseFirestore? db;
+  final WidgetBuilder builder;
+  const UserDirectoryBuilder({super.key, this.db, required this.builder});
+  @override
+  Widget build(BuildContext context) {
+    final dir = UserDirectory.lookup(db: db);
+    if (dir == null) return builder(context);
+    return ValueListenableBuilder<int>(valueListenable: dir.version, builder: (context, _, _) => builder(context));
+  }
+}
+
+// A person's name as text, live: current name by uid, else stored.
+class UserNameText extends StatelessWidget {
+  final String? uid;
+  final String? storedName;
+  final FirebaseFirestore? db;
+  final String fallback;
+  final String prefix;
+  final String suffix;
+  final TextStyle? style;
+  final int? maxLines;
+  final TextOverflow? overflow;
+  const UserNameText({
+    super.key,
+    required this.uid,
+    required this.storedName,
+    this.db,
+    this.fallback = '-',
+    this.prefix = '',
+    this.suffix = '',
+    this.style,
+    this.maxLines,
+    this.overflow,
+  });
+  @override
+  Widget build(BuildContext context) => UserDirectoryBuilder(
+        db: db,
+        builder: (_) => Text(
+          '$prefix${displayNameFor(uid, storedName, db: db, fallback: fallback)}$suffix',
+          style: style,
+          maxLines: maxLines,
+          overflow: overflow,
+        ),
+      );
 }
 
 // "Name (role)" of whoever is exporting — ONE doc read at export time
@@ -69298,7 +69693,8 @@ class _DailyChecksScreenState extends State<DailyChecksScreen>
 
   Widget _checkCard(Map<String, dynamic> data) {
     final vehicleNumber = (data['vehicleNumber'] ?? '').toString();
-    final driverName = (data['driverName'] ?? '').toString();
+    final driverName = displayNameFor(data['driverUid'] as String?, data['driverName'] as String?,
+        db: widget.firestoreOverride, fallback: '');
     final date = (data['date'] ?? '').toString();
     final hasLow = data['hasLow'] == true;
     final checks = ((data['checks'] as List?) ?? const [])
@@ -69558,7 +69954,7 @@ class _DailyChecksScreenState extends State<DailyChecksScreen>
             _fleetRowCard(
               key: ValueKey('daily-checks-checked-${row.truckId}'),
               truckNumber: row.truckNumber,
-              driverLine: 'Checked by ${(row.check!['driverName'] ?? row.driverName ?? '—')} · '
+              driverLine: 'Checked by ${displayNameFor(row.check!['driverUid'] as String?, (row.check!['driverName'] ?? row.driverName) as String?, db: widget.firestoreOverride, fallback: '—')} · '
                   '${formatColomboDateTime(row.check!['deviceSubmittedAt'] ?? row.check!['submittedAt'])}',
               chip: row.check!['hasLow'] == true ? 'LOW' : 'CHECKED',
               chipColor: row.check!['hasLow'] == true ? Colors.white : AppColors.success,
@@ -75384,7 +75780,7 @@ class DailyCheckReadOnlyScreen extends StatelessWidget {
         padding: const EdgeInsets.all(16),
         children: [
           Text(
-            'Submitted by ${data['submittedByName'] ?? data['driverName'] ?? '-'} '
+            'Submitted by ${displayNameFor((data['submittedBy'] ?? data['driverUid']) as String?, (data['submittedByName'] ?? data['driverName']) as String?)} '
             'at ${formatClockTime(data['submittedAt'] ?? data['updatedAt'])}',
             style: const TextStyle(fontWeight: FontWeight.w600),
           ),
@@ -81840,7 +82236,7 @@ Future<UnloadingReceivedLoad> loadUnloadingReceivedRows({
           loadedAt: ts(src?['loadStartedAt']) ?? ts(src?['createdAt']) ?? ts(f['time']),
           received: f['received'] == true,
           receivedAt: ts(f['receivedAt']),
-          receivedBy: (f['receivedByName'] ?? '').toString(),
+          receivedBy: displayNameFor(f['receivedByUid'] as String?, f['receivedByName'] as String?, db: db, fallback: ''),
         ));
       }
     } catch (e) {
@@ -84197,8 +84593,11 @@ class _MachineSessionList extends StatelessWidget {
           children: sessions.map((doc) {
             final data = doc.data() as Map<String, dynamic>;
             final isActive = data['status'] == 'active';
-            final personName =
-                data['supervisorName'] ?? data['driverName'] ?? '-';
+            // Current users/{uid} name when the session carries a uid.
+            final personName = displayNameFor(
+              (data['supervisorUid'] ?? data['supervisorId'] ?? data['driverUid']) as String?,
+              (data['supervisorName'] ?? data['driverName']) as String?,
+            );
 
             return Padding(
               padding: const EdgeInsets.only(bottom: 10),

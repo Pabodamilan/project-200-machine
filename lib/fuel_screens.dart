@@ -21,7 +21,9 @@ import 'main.dart'
         kDailyCheckTimezone,
         exportDataTable,
         pushWebAware,
-        vehicleMatchKey;
+        vehicleMatchKey,
+        displayNameFor,
+        UserDirectoryBuilder;
 import 'widgets/data_table_view.dart';
 import 'widgets/table_export.dart' show buildTableExport, exportTablePdf, exportTablePng;
 
@@ -872,7 +874,7 @@ class _FuelVouchersScreenState extends State<FuelVouchersScreen> with SingleTick
         Expanded(
           child: DataTableView<FuelFill>(
             key: const ValueKey('fuel-fills-table'),
-            columns: fuelFillColumns(intervals: intervalsByEndFill(_lookbackFills)),
+            columns: fuelFillColumns(intervals: intervalsByEndFill(_lookbackFills), db: _repo.db),
             rows: fills,
             controller: _fillsCtl,
             rowKey: (f) => f.id,
@@ -927,7 +929,9 @@ class _FuelVouchersScreenState extends State<FuelVouchersScreen> with SingleTick
 // All fill columns (screen + export). [intervals]: fill id -> the
 // full-to-full interval ending at it (km/L). Voided fills show a "Void"
 // chip and their reason; totals elsewhere already exclude them.
-List<DataTableColumn<FuelFill>> fuelFillColumns({Map<String, FuelInterval> intervals = const {}}) {
+// "Entered by" is the CURRENT users/{uid} name ([db]'s directory), else the
+// name stored on the fill.
+List<DataTableColumn<FuelFill>> fuelFillColumns({Map<String, FuelInterval> intervals = const {}, FirebaseFirestore? db}) {
   DataTableColumn<FuelFill> t(String label, double w, String Function(FuelFill) v,
           {int Function(FuelFill, FuelFill)? cmp, bool num = false, bool isDate = false}) =>
       DataTableColumn<FuelFill>(
@@ -955,7 +959,7 @@ List<DataTableColumn<FuelFill>> fuelFillColumns({Map<String, FuelInterval> inter
     t('km/L', 60, (f) => f.isVoid ? '-' : formatKmPerL(intervals[f.id]?.kmPerL),
         cmp: (a, b) => (intervals[a.id]?.kmPerL ?? 0).compareTo(intervals[b.id]?.kmPerL ?? 0), num: true),
     t('Km src', 80, (f) => '${f.kmSource}${f.kmStale ? ' (stale)' : ''}'),
-    t('Entered by', 100, (f) => f.enteredByName),
+    t('Entered by', 100, (f) => displayNameFor(f.enteredByUid, f.enteredByName, db: db, fallback: '')),
     t('Note', 140, (f) => f.note.isEmpty ? '-' : f.note),
     DataTableColumn<FuelFill>(
       label: 'Status',
@@ -1157,7 +1161,9 @@ Future<void> showFuelFillSheet(BuildContext context,
             Text('Voucher ${fill.voucherNo} · ${fill.litres.toStringAsFixed(2)} L · ${formatRs(fill.amount)}'
                 ' · Rs/L ${(fill.pricePerLitre ?? 0).toStringAsFixed(2)}'),
             Text('${fill.fullTank ? 'Full tank' : 'Partial'} · ${formatKm(fill.kmAtFill)} (${fill.kmSource}'
-                '${fill.kmStale ? ', stale' : ''}) · by ${fill.enteredByName}', style: _small),
+                '${fill.kmStale ? ', stale' : ''}) · by '
+                '${displayNameFor(fill.enteredByUid, fill.enteredByName, db: repo.db, fallback: '')}',
+                style: _small),
             if (fill.note.isNotEmpty) Text('Note: ${fill.note}', style: _small),
             if (fill.isVoid)
               Text('VOID${fill.voidReason.isEmpty ? '' : ' — ${fill.voidReason}'}',
@@ -1927,7 +1933,7 @@ class _FuelVoucherDetailScreenState extends State<FuelVoucherDetailScreen> with 
             filters: filters);
       } else {
         await _exportRows<FuelFill>(format, 'Fuel voucher ${v.voucherNo} — fills',
-            fuelVoucherDetailFillColumns(_intervals), _shownFills, header, filters);
+            fuelVoucherDetailFillColumns(_intervals, db: _repo.db), _shownFills, header, filters);
       }
     } else {
       final header = [
@@ -1970,8 +1976,12 @@ class _FuelVoucherDetailScreenState extends State<FuelVoucherDetailScreen> with 
     }
   }
 
+  // Rebuilt when the users directory changes, so a renamed person shows
+  // their new name in the header, the fills table and the notes at once.
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => UserDirectoryBuilder(db: _repo.db, builder: _build);
+
+  Widget _build(BuildContext context) {
     final v = _v;
     final s = v == null ? null : summarizeVoucher(v, _fills);
     final now = (widget.nowOverride ?? DateTime.now)();
@@ -2093,7 +2103,8 @@ class _FuelVoucherDetailScreenState extends State<FuelVoucherDetailScreen> with 
     final meta = [
       if (v.issuedDate != null) 'Issued ${colomboYmd(v.issuedDate!)}',
       if (v.expiryDate != null) 'Expires ${colomboYmd(v.expiryDate!)}',
-      if (v.createdByName.isNotEmpty) 'by ${v.createdByName}',
+      if (v.createdByName.isNotEmpty || v.createdByUid.isNotEmpty)
+        'by ${displayNameFor(v.createdByUid, v.createdByName, db: _repo.db, fallback: '')}',
       if (v.note.isNotEmpty) v.note,
     ].join(' · ');
     final canNote = s.balance > kMoneyEpsilon && _canAddNote && v.status != 'void';
@@ -2367,7 +2378,7 @@ class _FuelVoucherDetailScreenState extends State<FuelVoucherDetailScreen> with 
                       padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
                       child: DataTableView<FuelFill>(
                         key: const ValueKey('fuel-voucher-fills'),
-                        columns: fuelVoucherDetailFillColumns(_intervals),
+                        columns: fuelVoucherDetailFillColumns(_intervals, db: _repo.db),
                         rows: shown,
                         controller: _fillsCtl,
                         rowKey: (f) => f.id,
@@ -2541,7 +2552,8 @@ class _FuelVoucherDetailScreenState extends State<FuelVoucherDetailScreen> with 
                 if (n.category != null) n.category!,
                 if (n.amount != null) formatRs(n.amount!),
                 'balance then ${formatRs(n.balanceAtNote)}',
-                '${n.createdByName}${n.createdAt == null ? '' : ' · ${colomboYmdHm(n.createdAt!)}'}',
+                '${displayNameFor(n.createdByUid, n.createdByName, db: _repo.db, fallback: '')}'
+                    '${n.createdAt == null ? '' : ' · ${colomboYmdHm(n.createdAt!)}'}',
               ].join(' · '),
               style: _small,
             ),
@@ -2558,8 +2570,10 @@ const List<String> kVoucherDetailFillColumnOrder = [
   'Rs/L', 'Km', 'Km src', 'Full', 'Entered by', 'Note', 'Void reason', 'Voucher',
 ];
 
-List<DataTableColumn<FuelFill>> fuelVoucherDetailFillColumns(Map<String, FuelInterval> intervals) {
-  final all = fuelFillColumns(intervals: intervals);
+// [db]: whose users directory resolves "Entered by" to the current name.
+List<DataTableColumn<FuelFill>> fuelVoucherDetailFillColumns(Map<String, FuelInterval> intervals,
+    {FirebaseFirestore? db}) {
+  final all = fuelFillColumns(intervals: intervals, db: db);
   int rank(DataTableColumn<FuelFill> c) {
     final i = kVoucherDetailFillColumnOrder.indexOf(c.label);
     return i < 0 ? kVoucherDetailFillColumnOrder.length : i;
