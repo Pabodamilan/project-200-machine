@@ -18574,6 +18574,142 @@ bool isMeterReversed(Map<String, dynamic> data) {
   return start is num && end is num && end < start;
 }
 
+// ---------------- SITE REPORT "CHANGE DATE" ----------------
+// A site report's day lives in ONE field: 'date' ('yyyy-MM-dd' string) on the
+// report doc itself — a daily_sessions/{id}/work_records/{id} doc or a
+// manual_site_reports/{id} doc. Every list / total / chart / export / range
+// query on Site Reports (and the transport/salary screens that read the same
+// work_records) filters and groups on that string, so changing it is what
+// moves the row. Doc ids never contain the date, so nothing is renamed. The
+// only other copy of the date is the record's unloading_feed mirror
+// (unloading_feed/{siteId}/loads/{recordId}.date), updated alongside it.
+
+// Same gate as the existing Edit/Delete/Verified actions.
+bool canChangeReportDate(Map<String, dynamic>? userData) {
+  final role = userData?['role'];
+  return role == 'admin' ||
+      role == 'owner' ||
+      (role == 'management' && userData?['canEditReports'] == true);
+}
+
+String reportDateKey(DateTime d) =>
+    '${d.year.toString().padLeft(4, '0')}-'
+    '${d.month.toString().padLeft(2, '0')}-'
+    '${d.day.toString().padLeft(2, '0')}';
+
+DateTime? parseReportDateKey(Object? value) {
+  final parts = (value ?? '').toString().split('-');
+  if (parts.length != 3) return null;
+  final y = int.tryParse(parts[0]);
+  final m = int.tryParse(parts[1]);
+  final d = int.tryParse(parts[2]);
+  if (y == null || m == null || d == null) return null;
+  return DateTime(y, m, d);
+}
+
+// null = OK. Rejects no date and any day after today (local calendar day).
+String? validateReportDate(DateTime? picked, {DateTime? now}) {
+  if (picked == null) return 'Pick a date.';
+  final today = now ?? DateTime.now();
+  final todayDay = DateTime(today.year, today.month, today.day);
+  final pickedDay = DateTime(picked.year, picked.month, picked.day);
+  if (pickedDay.isAfter(todayDay)) return 'Future dates are not allowed.';
+  return null;
+}
+
+// Warnings shown in the confirm dialog for things that carry the date too or
+// are grouped by it.
+List<String> reportDateChangeWarnings(Map<String, dynamic> data) {
+  final warnings = <String>[];
+  final isManual = data['isManualEntry'] == true;
+  final oldDate = (data['date'] ?? '').toString();
+  if (!isManual) {
+    warnings.add(
+      "This load belongs to the supervisor's work day of $oldDate. That "
+      'work day is not changed, so Site History / user profile day lists '
+      'will no longer count this load under it.',
+    );
+  }
+  final hasFeed =
+      (data['unloadingSiteId'] ?? '').toString().isNotEmpty ||
+      (data['unloadingSiteName'] ?? '').toString().trim().isNotEmpty;
+  if (hasFeed) {
+    warnings.add('Its unloading-site feed entry moves to the new date too.');
+  }
+  if (data['isVerified'] == true) {
+    warnings.add('The report stays Verified.');
+  }
+  if (data['isCompleted'] != true && !isManual) {
+    warnings.add('This load is still active (not completed).');
+  }
+  warnings.add('The Google Sheets row is updated in place.');
+  return warnings;
+}
+
+class ReportDateChangeResult {
+  final String oldDate;
+  final String newDate;
+  final String? unloadingSiteId;
+  const ReportDateChangeResult(this.oldDate, this.newDate, this.unloadingSiteId);
+}
+
+// One batch: the report's 'date' + audit fields; the unloading_feed mirror is
+// queued on the same batch and written by commitWithUnloadingFeed (feed
+// failure never rolls back the report change — same as every other edit).
+Future<ReportDateChangeResult> changeSiteReportDate({
+  required FirebaseFirestore db,
+  required DocumentReference ref,
+  required Map<String, dynamic> data,
+  required DateTime newDate,
+  required String actorUid,
+  required String actorName,
+  Map<String, dynamic>? actorData,
+  DateTime? now,
+}) async {
+  if (actorData != null && !canChangeReportDate(actorData)) {
+    throw StateError('Not allowed to change report dates.');
+  }
+  final error = validateReportDate(newDate, now: now);
+  if (error != null) throw ArgumentError(error);
+  final oldDate = (data['date'] ?? '').toString();
+  final newKey = reportDateKey(newDate);
+  if (newKey == oldDate) {
+    return ReportDateChangeResult(oldDate, newKey, null);
+  }
+
+  final batch = db.batch();
+  String? resolvedSiteId;
+  final siteName = (data['unloadingSiteName'] ?? '').toString().trim();
+  final oldSiteId = data['unloadingSiteId'] as String?;
+  if (siteName.isNotEmpty || (oldSiteId ?? '').isNotEmpty) {
+    resolvedSiteId = await reconcileUnloadingFeedEntry(
+      batch: batch,
+      recordId: ref.id,
+      oldSiteId: oldSiteId,
+      pickedSiteId: oldSiteId,
+      unloadingSiteName: siteName,
+      billNumber: (data['billNumber'] ?? '').toString(),
+      lorryNumber: (data['truckNumber'] ?? '').toString(),
+      date: newKey,
+      time: data['loadCompletedAt'] ?? data['loadStartedAt'] ?? data['createdAt'],
+      sourceType: data['isManualEntry'] == true ? 'manual_report' : 'work_record',
+      sourceRef: ref,
+      db: db,
+    );
+  }
+  batch.update(ref, {
+    'date': newKey,
+    'previousDate': oldDate,
+    'dateChangedAt': FieldValue.serverTimestamp(),
+    'dateChangedBy': actorUid,
+    'dateChangedByName': actorName,
+    if (resolvedSiteId != null && resolvedSiteId != oldSiteId)
+      'unloadingSiteId': resolvedSiteId,
+  });
+  await commitWithUnloadingFeed(batch, db: db);
+  return ReportDateChangeResult(oldDate, newKey, resolvedSiteId);
+}
+
 // ---------------- MANAGEMENT SITE REPORTS SCREEN (web-only) ----------------
 class ManagementSiteReportsScreen extends StatefulWidget {
   // Test-only hooks, same pattern as AddUserScreen/ServiceOverviewScreen:
@@ -18581,10 +18717,17 @@ class ManagementSiteReportsScreen extends StatefulWidget {
   // the signed-in user are used exactly as before.
   final FirebaseFirestore? firestoreOverride;
   final String? currentUidOverride;
+  // Test-only: replaces showDatePicker in "Change date" (null in production).
+  final Future<DateTime?> Function(
+    BuildContext context,
+    DateTime initial,
+    DateTime last,
+  )? reportDatePickerOverride;
   const ManagementSiteReportsScreen({
     super.key,
     this.firestoreOverride,
     this.currentUidOverride,
+    this.reportDatePickerOverride,
   });
 
   @override
@@ -20886,6 +21029,218 @@ class _ManagementSiteReportsScreenState
     }
   }
 
+  // "Change date" action (same gate as Edit). Picker can't go past today;
+  // confirm shows old -> new date, site, supervisor and what else moves.
+  Future<void> _changeReportDate(
+    DocumentReference ref,
+    Map<String, dynamic> data,
+  ) async {
+    final userData =
+        (await _currentUserFuture).data() as Map<String, dynamic>?;
+    if (!mounted || !canChangeReportDate(userData)) return;
+
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final oldDate = (data['date'] ?? '').toString();
+    var initial = parseReportDateKey(oldDate) ?? today;
+    if (initial.isAfter(today)) initial = today;
+    final firstDate = DateTime(2020);
+    if (initial.isBefore(firstDate)) initial = firstDate;
+
+    final picker = widget.reportDatePickerOverride;
+    final picked = picker != null
+        ? await picker(context, initial, today)
+        : await showDatePicker(
+            context: context,
+            initialDate: initial,
+            firstDate: firstDate,
+            lastDate: today,
+            helpText: 'NEW REPORT DATE',
+          );
+    if (!mounted || picked == null) return;
+    final error = validateReportDate(picked, now: now);
+    if (error != null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error)));
+      return;
+    }
+    final newDate = reportDateKey(picked);
+    if (newDate == oldDate) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Same date — nothing changed.')),
+      );
+      return;
+    }
+
+    final siteName = _resolveSiteName(data, _siteNameById);
+    final supervisorName = (data['supervisorName'] ?? '').toString();
+    final warnings = reportDateChangeWarnings(data);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey('change-date-dialog'),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Text('Change report date?'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Site: ${siteName.isEmpty ? '-' : siteName}'),
+                Text(
+                  'Supervisor: ${supervisorName.isEmpty ? '-' : supervisorName}',
+                ),
+                if ((data['truckNumber'] ?? '').toString().isNotEmpty ||
+                    (data['billNumber'] ?? '').toString().isNotEmpty)
+                  Text(
+                    'Truck ${(data['truckNumber'] ?? '-')} · '
+                    'Bill ${(data['billNumber'] ?? '-')}',
+                  ),
+                const SizedBox(height: 12),
+                Text(
+                  'Old date: ${oldDate.isEmpty ? '-' : oldDate}',
+                  key: const ValueKey('change-date-old'),
+                ),
+                Text(
+                  'New date: $newDate',
+                  key: const ValueKey('change-date-new'),
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 12),
+                for (final w in warnings)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          Icons.warning_amber_rounded,
+                          size: 16,
+                          color: Colors.orange[800],
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(w, style: const TextStyle(fontSize: 12)),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('change-date-cancel'),
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            key: const ValueKey('change-date-confirm'),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('CHANGE DATE'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    try {
+      final result = await changeSiteReportDate(
+        db: _db,
+        ref: ref,
+        data: data,
+        newDate: picked,
+        actorUid:
+            widget.currentUidOverride ?? FirebaseAuth.instance.currentUser!.uid,
+        actorName: (userData?['name'] ?? '').toString(),
+        actorData: userData,
+        now: now,
+      );
+      _syncDateChangeToSheets(ref, {...data, 'date': result.newDate});
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Report date changed to ${result.newDate}.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to change date: $e')),
+        );
+      }
+    }
+  }
+
+  // Same Supervisor_Loads / Plant_Loads / site-specific update-in-place sync
+  // (same 17-column row, keyed by recordId) as _showEditRecordDialog, with
+  // the new date. Fire-and-forget; Sheets failures never affect Firestore.
+  Future<void> _syncDateChangeToSheets(
+    DocumentReference ref,
+    Map<String, dynamic> merged,
+  ) async {
+    try {
+      final syncRow = [
+        (merged['date'] ?? '').toString(),
+        (merged['machineName'] ?? '').toString(),
+        (merged['siteName'] ?? '').toString(),
+        (merged['supervisorName'] ?? '').toString(),
+        (merged['category'] ?? '').toString(),
+        (merged['truckNumber'] ?? '').toString(),
+        (merged['billNumber'] ?? '').toString(),
+        (merged['unloadingSiteName'] ?? '').toString(),
+        merged['distanceKm']?.toString() ?? '',
+        merged['startMeter']?.toString() ?? '',
+        merged['endMeter']?.toString() ?? '',
+        _formatSyncDuration(
+          (merged['totalDurationSeconds'] as num? ?? 0).toInt(),
+        ),
+        GoogleSheetsService.formatTime(merged['loadStartedAt']),
+        GoogleSheetsService.formatTime(merged['loadCompletedAt']),
+        (merged['truckDriverName'] ?? '').toString(),
+        (merged['cubeCount'] ?? '').toString(),
+        (merged['machineOperatorName'] ?? '').toString(),
+      ];
+      GoogleSheetsService.sendRow(
+        sheetName: 'Supervisor_Loads',
+        row: syncRow,
+        recordId: ref.id,
+      );
+      final siteName = (merged['siteName'] ?? '').toString();
+      final siteQuery = await _db
+          .collection('sites')
+          .where('name', isEqualTo: siteName)
+          .limit(1)
+          .get();
+      final siteData = siteQuery.docs.isNotEmpty
+          ? siteQuery.docs.first.data()
+          : null;
+      if (siteData?['isPlantSite'] == true) {
+        GoogleSheetsService.sendRow(
+          sheetName: 'Plant_Loads',
+          row: syncRow,
+          recordId: ref.id,
+        );
+      }
+      final siteSpecific =
+          (siteData?['sheetName'] as String?) ??
+          kSiteSheetMap[normalizeSiteNameForSheetLookup(siteName)];
+      if (siteSpecific != null) {
+        GoogleSheetsService.sendRow(
+          sheetName: siteSpecific,
+          row: syncRow,
+          recordId: ref.id,
+        );
+      }
+    } catch (e) {
+      debugPrint('Change date Sheets sync failed: $e');
+    }
+  }
+
   Widget _buildTable(
     List<Map<String, dynamic>> records,
     bool canEdit,
@@ -21059,6 +21414,20 @@ class _ManagementSiteReportsScreenState
                           color: AppTheme.primaryMid,
                         ),
                         onPressed: () => _showEditRecordDialog(
+                          data['_ref'] as DocumentReference,
+                          data,
+                        ),
+                      ),
+                      IconButton(
+                        key: ValueKey(
+                          'change-date-${(data['_ref'] as DocumentReference).id}',
+                        ),
+                        icon: const Icon(
+                          Icons.edit_calendar,
+                          color: AppTheme.primaryMid,
+                        ),
+                        tooltip: 'Change date',
+                        onPressed: () => _changeReportDate(
                           data['_ref'] as DocumentReference,
                           data,
                         ),
@@ -21367,8 +21736,9 @@ class _ManagementSiteReportsScreenState
                               showMeters: canViewReportMeters(role),
                             ),
                             const SizedBox(height: 12),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.end,
+                            Wrap(
+                              alignment: WrapAlignment.end,
+                              crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 const Text('Rows per page: '),
                                 DropdownButton<int>(

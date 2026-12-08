@@ -276,15 +276,20 @@ void main() {
         final bv = RegExp(r'batch:\s*(\w+),').firstMatch(callText)!.group(1)!;
         final rest = src.substring(m.end);
         final raw = rest.indexOf('$bv.commit()');
-        final viaHelper = rest.indexOf('commitWithUnloadingFeed($bv)');
+        // `commitWithUnloadingFeed(batch)` or `commitWithUnloadingFeed(batch, db: ...)`.
+        final viaHelper = RegExp('commitWithUnloadingFeed\\(${RegExp.escape(bv)}[,)]')
+                .firstMatch(rest)
+                ?.start ??
+            -1;
         expect(viaHelper, isNonNegative, reason: 'call at offset ${m.start}');
         expect(raw == -1 || viaHelper < raw, isTrue,
             reason: '$bv committed raw before the feed helper (offset ${m.start})');
         calls++;
       }
       // 4 report screens x (edit, add manual, delete, mark completed) +
-      // supervisor create + complete + GPS auto-complete.
-      expect(calls, 19);
+      // supervisor create + complete + GPS auto-complete + Site Reports
+      // "Change date" (changeSiteReportDate).
+      expect(calls, 20);
     });
   });
 
