@@ -74,6 +74,7 @@ import 'vehicle_meter_logic.dart';
 import 'vehicle_meter_widgets.dart' show VehicleMeterCluster, VehicleNextServices, offerRaiseVehicleMeter;
 import 'garage_ui.dart';
 import 'form_guard.dart';
+import 'admin_management.dart';
 
 // Forces every keystroke to uppercase, cursor position preserved — applied
 // via `inputFormatters` (not `onChanged`, which only reacts after Flutter's
@@ -225,6 +226,13 @@ class AppScrollBehavior extends MaterialScrollBehavior {
   };
 }
 
+// The signed-in user's users/{uid} doc as AuthGate read it (no extra
+// reads); null when signed out / in tests.
+class CurrentUserSession {
+  CurrentUserSession._();
+  static Map<String, dynamic>? data;
+}
+
 // ---------------- AUTH GATE (auto-login check) ----------------
 class AuthGate extends StatefulWidget {
   const AuthGate({super.key});
@@ -358,6 +366,33 @@ class _AuthGateState extends State<AuthGate> {
             final data = userSnapshot.data!.data() as Map<String, dynamic>;
             final role = data['role'] ?? '';
             final name = data['name'] ?? '';
+            // The signed-in user's doc, read here once: Super Admin chip etc.
+            CurrentUserSession.data = data;
+
+            // Disabled by a Super Admin / admin (users/{uid}.disabled). The
+            // Firebase Auth account itself can't be disabled from the app.
+            if (isUserDisabled(data)) {
+              return Scaffold(
+                key: const ValueKey('account-disabled'),
+                body: Container(
+                  decoration: const BoxDecoration(gradient: AppTheme.mainGradient),
+                  child: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text('This account is disabled. Ask an admin.',
+                            style: TextStyle(color: Colors.white, fontSize: 16)),
+                        const SizedBox(height: 16),
+                        ElevatedButton(
+                          onPressed: () => FirebaseAuth.instance.signOut(),
+                          child: const Text('Back to Login'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
 
             if (!_garageNotificationChecked) {
               _garageNotificationChecked = true;
@@ -1687,6 +1722,37 @@ class _LoginScreenState extends State<LoginScreen> {
 }
 
 // ---------------- ADMIN DASHBOARD ----------------
+// "Super Admin" chip on the admin / owner home (from the doc AuthGate
+// already read). An owner has no Manage Users tile, so a Super Admin owner
+// gets one here.
+class SuperAdminHomeBadge extends StatelessWidget {
+  final bool showManageUsers;
+  final Map<String, dynamic>? userDataOverride;
+  const SuperAdminHomeBadge({super.key, this.showManageUsers = false, this.userDataOverride});
+  @override
+  Widget build(BuildContext context) {
+    if (!isSuperAdmin(userDataOverride ?? CurrentUserSession.data)) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          const SuperAdminChip(key: ValueKey('my-super-admin-chip')),
+          if (showManageUsers)
+            OutlinedButton.icon(
+              key: const ValueKey('owner-manage-users'),
+              onPressed: () => pushWebAware(context, const ManageUsersScreen()),
+              icon: const Icon(Icons.manage_accounts, size: 18),
+              label: const Text('Manage Users'),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class AdminDashboard extends StatelessWidget {
   final String name;
   const AdminDashboard({super.key, required this.name});
@@ -1712,6 +1778,7 @@ class AdminDashboard extends StatelessWidget {
             'Welcome, $name (Admin)',
             style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
           ),
+          const SuperAdminHomeBadge(),
           const SizedBox(height: 24),
           _WebStaggeredFadeIn(
             index: 0,
@@ -2355,7 +2422,10 @@ class AdminDashboard extends StatelessWidget {
 class AddUserScreen extends StatefulWidget {
   final FirebaseFirestore? firestoreOverride;
   final String? currentUidOverride;
-  const AddUserScreen({super.key, this.firestoreOverride, this.currentUidOverride});
+  // Test seam: replaces the secondary-app createUserWithEmailAndPassword
+  // (returns the new uid). Production always uses the real flow.
+  final Future<String> Function(String email, String password)? createAuthAccountOverride;
+  const AddUserScreen({super.key, this.firestoreOverride, this.currentUidOverride, this.createAuthAccountOverride});
 
   @override
   State<AddUserScreen> createState() => _AddUserScreenState();
@@ -2392,7 +2462,9 @@ class _AddUserScreenState extends State<AddUserScreen> {
   // AdminDashboard today, but checking the signed-in user's own role
   // directly (rather than relying on "well, only admin can reach this
   // screen") keeps the gate correct even if that ever changes.
-  bool _canCreateTechnical = false;
+  // The signed-in viewer's users doc (same single read as before): decides
+  // the role list — Admin / Owner only for a Super Admin.
+  Map<String, dynamic>? _viewerData;
 
   @override
   void initState() {
@@ -2405,9 +2477,8 @@ class _AddUserScreenState extends State<AddUserScreen> {
       final uid = _uid;
       if (uid == null) return;
       final doc = await _db.collection('users').doc(uid).get();
-      final role = doc.data()?['role'] as String?;
       if (mounted) {
-        setState(() => _canCreateTechnical = role == 'admin' || role == 'owner');
+        setState(() => _viewerData = doc.data());
       }
     } catch (_) {
       // Leave the Technical option hidden if this fails.
@@ -2552,29 +2623,48 @@ class _AddUserScreenState extends State<AddUserScreen> {
       return;
     }
 
+    // Admin / owner accounts: Super Admin only (also guards a stale screen).
+    if (isAdminOrOwnerRole(_selectedRole) && !isSuperAdmin(_viewerData)) {
+      setState(() {
+        _isError = true;
+        _message = 'Only a Super Admin can create an admin or owner account.';
+      });
+      return;
+    }
+
     setState(() {
       _isLoading = true;
       _message = '';
     });
 
     try {
-      // Use a SECONDARY Firebase app so the Admin doesn't get logged out
-      FirebaseApp tempApp = await Firebase.initializeApp(
-        name: 'tempApp_${DateTime.now().millisecondsSinceEpoch}',
-        options: Firebase.app().options,
-      );
+      final String newUid;
+      final override = widget.createAuthAccountOverride;
+      if (override != null) {
+        newUid = await override(_emailController.text.trim(), _passwordController.text.trim());
+      } else {
+        // Use a SECONDARY Firebase app so the Admin doesn't get logged out
+        FirebaseApp tempApp = await Firebase.initializeApp(
+          name: 'tempApp_${DateTime.now().millisecondsSinceEpoch}',
+          options: Firebase.app().options,
+        );
 
-      FirebaseAuth tempAuth = FirebaseAuth.instanceFor(app: tempApp);
+        FirebaseAuth tempAuth = FirebaseAuth.instanceFor(app: tempApp);
 
-      UserCredential newUser = await tempAuth.createUserWithEmailAndPassword(
-        email: _emailController.text.trim(),
-        password: _passwordController.text.trim(),
-      );
+        UserCredential newUser = await tempAuth.createUserWithEmailAndPassword(
+          email: _emailController.text.trim(),
+          password: _passwordController.text.trim(),
+        );
+        newUid = newUser.user!.uid;
+        // Sign out and delete the temporary app instance
+        await tempAuth.signOut();
+        await tempApp.delete();
+      }
 
       // Save role info in Firestore "users" collection
-      await FirebaseFirestore.instance
+      await _db
           .collection('users')
-          .doc(newUser.user!.uid)
+          .doc(newUid)
           .set({
             'name': _nameController.text.trim(),
             'email': _emailController.text.trim(),
@@ -2597,7 +2687,7 @@ class _AddUserScreenState extends State<AddUserScreen> {
             // 'owner' here; every other role gets whatever the checkbox
             // grid below has selected (including an empty list, meaning no
             // Truck Repair tasks at all for that account).
-            'repairPermissions': _selectedRole == 'owner'
+            'repairPermissions': isAdminOrOwnerRole(_selectedRole)
                 ? <String>[]
                 : (_repairPermsKey.currentState?.selected.toList() ?? <String>[]),
             // Not role-gated, unlike the flags above — Garage/Warehouse
@@ -2615,9 +2705,14 @@ class _AddUserScreenState extends State<AddUserScreen> {
             'createdAt': FieldValue.serverTimestamp(),
           });
 
-      // Sign out and delete the temporary app instance
-      await tempAuth.signOut();
-      await tempApp.delete();
+      if (isAdminOrOwnerRole(_selectedRole)) {
+        await recordAdminCreated(
+          db: _db,
+          actor: AdminActor(uid: _uid ?? '', name: (_viewerData?['name'] ?? '').toString(), data: _viewerData),
+          newUid: newUid,
+          role: _selectedRole,
+        );
+      }
 
       setState(() {
         _isError = false;
@@ -2714,44 +2809,13 @@ class _AddUserScreenState extends State<AddUserScreen> {
             const SizedBox(height: 8),
             Column(
               children: [
-                RadioListTile<String>(
-                  title: const Text('Supervisor'),
-                  value: 'supervisor',
-                  groupValue: _selectedRole,
-                  onChanged: (val) => _selectRole(val!),
-                ),
-                RadioListTile<String>(
-                  title: const Text('Owner'),
-                  value: 'owner',
-                  groupValue: _selectedRole,
-                  onChanged: (val) => _selectRole(val!),
-                ),
-                RadioListTile<String>(
-                  title: const Text('Field Worker (Driver / Operator)'),
-                  value: 'field_worker',
-                  groupValue: _selectedRole,
-                  onChanged: (val) => _selectRole(val!),
-                ),
-                RadioListTile<String>(
-                  title: const Text('Management (website only)'),
-                  value: 'management',
-                  groupValue: _selectedRole,
-                  onChanged: (val) => _selectRole(val!),
-                ),
-                RadioListTile<String>(
-                  title: const Text('Unloading Site (read-only)'),
-                  value: 'unloading_site',
-                  groupValue: _selectedRole,
-                  onChanged: (val) => _selectRole(val!),
-                ),
-                // Admin/Owner only — see _loadCanCreateTechnical(). Entering
-                // this role pre-fills Garage + Warehouse Access and the
-                // repairPermissions checkbox grid below with
-                // technicalDefaults() (still fully editable afterward).
-                if (_canCreateTechnical)
+                // By viewer (addUserRoleChoices): Owner and Admin only for
+                // a Super Admin; Technical for admin / owner (as before).
+                for (final r in addUserRoleChoices(_viewerData))
                   RadioListTile<String>(
-                    title: const Text('Technical (mechanic / engineer)'),
-                    value: 'technical',
+                    key: ValueKey('add-user-role-$r'),
+                    title: Text(kRoleLabels[r] ?? r),
+                    value: r,
                     groupValue: _selectedRole,
                     onChanged: (val) => _selectRole(val!),
                   ),
@@ -3027,6 +3091,8 @@ class _AddUserScreenState extends State<AddUserScreen> {
 }
 
 // ---------------- MANAGE USERS SCREEN ----------------
+const String kAdminsFilter = 'ADMINS';
+
 // ---- Edit a user's name (admin / owner) ----
 const Duration kUserSearchDebounce = Duration(milliseconds: 150);
 const int kUserNameMin = 2;
@@ -3265,6 +3331,8 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
   late final Stream<QuerySnapshot> _usersStream = _db.collection('users').snapshots();
   // Edit name: admin / owner only (same as the users write rule).
   late final Future<({bool canEditNames, String name})> _me = _loadMe();
+  // The viewer's own users doc (read once, with _me): Super Admin rules.
+  Map<String, dynamic>? _meData;
 
   Future<({bool canEditNames, String name})> _loadMe() async {
     final uid = _myUid;
@@ -3272,10 +3340,98 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
     try {
       final d = (await _db.collection('users').doc(uid).get()).data();
       final role = d?['role'];
+      if (mounted) setState(() => _meData = d);
       return (canEditNames: role == 'admin' || role == 'owner', name: (d?['name'] ?? '').toString());
     } catch (_) {
       return (canEditNames: false, name: '');
     }
+  }
+
+  AdminActor get _actor =>
+      AdminActor(uid: _myUid ?? '', name: (_meData?['name'] ?? '').toString(), data: _meData);
+
+  Future<void> _runAdminAction(Future<void> Function() action, String done) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    try {
+      await action();
+      messenger?.showSnackBar(SnackBar(content: Text(done)));
+    } on AdminActionDenied catch (e) {
+      messenger?.showSnackBar(SnackBar(key: const ValueKey('admin-action-denied'), content: Text(e.message)));
+    } catch (e) {
+      messenger?.showSnackBar(SnackBar(content: Text('Failed: $e')));
+    }
+  }
+
+  // Super Admin actions for one row (change role, Super Admin, disable).
+  Widget _superAdminMenu(String userId, Map<String, dynamic> data) {
+    final name = (data['name'] ?? 'this user').toString();
+    final role = (data['role'] ?? '').toString();
+    final targetIsSuper = isSuperAdmin(data);
+    final disabled = isUserDisabled(data);
+    return PopupMenuButton<String>(
+      key: ValueKey('admin-menu-$userId'),
+      tooltip: 'Admin actions',
+      icon: const Icon(Icons.admin_panel_settings_outlined),
+      onSelected: (v) async {
+        switch (v) {
+          case 'role':
+            final newRole = await pickNewRole(context, targetName: name, currentRole: role);
+            if (newRole == null || !mounted) return;
+            if (!await confirmAdminAction(context,
+                title: 'Change role?',
+                message: 'Change $name from ${kRoleLabels[role] ?? role} to ${kRoleLabels[newRole] ?? newRole}?',
+                confirmLabel: 'CHANGE ROLE')) {
+              return;
+            }
+            await _runAdminAction(
+                () => changeUserRole(db: _db, actor: _actor, targetUid: userId, newRole: newRole), 'Role changed.');
+          case 'grant':
+          case 'revoke':
+            final grant = v == 'grant';
+            if (!await confirmAdminAction(context,
+                title: grant ? 'Make Super Admin?' : 'Remove Super Admin?',
+                message: grant
+                    ? '$name will be able to create and remove admins and owners.'
+                    : '$name will no longer be able to manage admins and owners.',
+                confirmLabel: grant ? 'MAKE SUPER ADMIN' : 'REMOVE',
+                danger: !grant)) {
+              return;
+            }
+            await _runAdminAction(() => setSuperAdmin(db: _db, actor: _actor, targetUid: userId, grant: grant),
+                grant ? 'Super Admin granted.' : 'Super Admin removed.');
+          case 'disable':
+          case 'enable':
+            final dis = v == 'disable';
+            if (!await confirmAdminAction(context,
+                title: dis ? 'Disable account?' : 'Enable account?',
+                message: dis ? '$name will be signed out and cannot use the app.' : '$name can use the app again.',
+                confirmLabel: dis ? 'DISABLE' : 'ENABLE',
+                danger: dis)) {
+              return;
+            }
+            await _runAdminAction(() => setUserDisabled(db: _db, actor: _actor, targetUid: userId, disabled: dis),
+                dis ? 'Account disabled.' : 'Account enabled.');
+        }
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem(key: ValueKey('admin-menu-role-$userId'), value: 'role', child: const Text('Change role…')),
+        if (isAdminOrOwnerRole(role) && !targetIsSuper)
+          PopupMenuItem(key: ValueKey('admin-menu-grant-$userId'), value: 'grant', child: const Text('Make Super Admin')),
+        if (targetIsSuper)
+          PopupMenuItem(key: ValueKey('admin-menu-revoke-$userId'), value: 'revoke', child: const Text('Remove Super Admin')),
+        PopupMenuItem(
+          key: ValueKey('admin-menu-${disabled ? 'enable' : 'disable'}-$userId'),
+          value: disabled ? 'enable' : 'disable',
+          child: Text(disabled ? 'Enable account' : 'Disable account'),
+        ),
+      ],
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _me; // load the viewer once (name edit + Super Admin rules)
   }
 
   @override
@@ -3385,7 +3541,9 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                   builder: (context, query, _) {
           final users = allUsers.where((doc) {
             final data = doc.data() as Map<String, dynamic>;
-            if (_roleFilter != 'ALL' &&
+            if (_roleFilter == kAdminsFilter) {
+              if (!isAdminOrOwnerRole(data['role'])) return false;
+            } else if (_roleFilter != 'ALL' &&
                 (data['role'] ?? '').toString() != _roleFilter) {
               return false;
             }
@@ -3402,6 +3560,8 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                     scrollDirection: Axis.horizontal,
                     children: [
                       _roleChip('ALL'),
+                      // Super Admin: admin + owner accounts together.
+                      if (isSuperAdmin(_meData)) _roleChip(kAdminsFilter),
                       for (final r in sortedRoles) _roleChip(r),
                     ],
                   ),
@@ -3445,9 +3605,11 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                   : Colors.orange;
 
               final userId = users[index].id;
-              final currentUserUid = FirebaseAuth.instance.currentUser?.uid;
-              final isSelf = userId == currentUserUid;
+              final isSelf = userId == _myUid;
               final photoBase64 = data['photoBase64'] as String?;
+              // Admin / owner rows are read-only unless the viewer is a
+              // Super Admin (canManageUser).
+              final canManage = canManageUser(_meData, data);
 
               return KeyedSubtree(
                 key: ValueKey('manage-users-row-$userId'),
@@ -3466,9 +3628,29 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                             ? Icon(Icons.person, color: roleColor)
                             : null,
                       ),
-                      title: Text(
-                        (data['name'] ?? '').toString().trim().isEmpty ? 'No name' : data['name'].toString(),
-                        key: ValueKey('manage-users-name-$userId'),
+                      title: Wrap(
+                        spacing: 6,
+                        runSpacing: 2,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            (data['name'] ?? '').toString().trim().isEmpty ? 'No name' : data['name'].toString(),
+                            key: ValueKey('manage-users-name-$userId'),
+                          ),
+                          if (isSuperAdmin(data))
+                            SuperAdminChip(key: ValueKey('super-admin-badge-$userId'), dense: true),
+                          if (isUserDisabled(data))
+                            Container(
+                              key: ValueKey('disabled-badge-$userId'),
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFDECEC),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: const Text('DISABLED',
+                                  style: TextStyle(color: Color(0xFFB91C1C), fontSize: 10.5, fontWeight: FontWeight.w800)),
+                            ),
+                        ],
                       ),
                       subtitle: role == 'unloading_site'
                           ? Column(
@@ -3502,7 +3684,9 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                       },
                       // Narrow screens: the action buttons scroll sideways instead of
                       // overflowing the row (every button is still there).
-                      trailing: ConstrainedBox(
+                      // Read-only (no buttons) when the viewer may not manage
+                      // this account (admin / owner rows for a normal admin).
+                      trailing: !canManage ? null : ConstrainedBox(
                         constraints: BoxConstraints(
                           maxWidth: MediaQuery.sizeOf(context).width < 700 ? MediaQuery.sizeOf(context).width * 0.42 : double.infinity,
                         ),
@@ -3512,6 +3696,7 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                         child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          if (isSuperAdmin(_meData) && !isSelf) _superAdminMenu(userId, data),
                           // Edit name: admin / owner only.
                           FutureBuilder<({bool canEditNames, String name})>(
                             future: _me,
@@ -3964,7 +4149,7 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                               onPressed: () => _showEditUnloadingSitesDialog(
                                 context: context,
                                 db: _db,
-                                actorUid: widget.currentUidOverride ?? currentUserUid,
+                                actorUid: _myUid,
                                 userId: userId,
                                 userName: (data['name'] ?? 'this user')
                                     .toString(),
@@ -3977,12 +4162,13 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                             ),
                           if (!isSelf)
                             IconButton(
+                              key: ValueKey('delete-user-$userId'),
                               icon: const Icon(Icons.delete, color: Colors.red),
                               onPressed: () {
                                 showDialog(
                                   context: context,
                                   builder: (_) => AlertDialog(
-                                    title: const Text('Delete User'),
+                                    title: Text('Delete ${data['name'] ?? 'this user'}?'),
                                     content: Text(
                                       'Remove access for ${data['name'] ?? 'this user'}? They will no longer be able to use the app.',
                                     ),
@@ -3992,23 +4178,16 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                                         child: const Text('Cancel'),
                                       ),
                                       ElevatedButton(
+                                        key: ValueKey('delete-user-confirm-$userId'),
                                         onPressed: () async {
-                                          await FirebaseFirestore.instance
-                                              .collection('users')
-                                              .doc(userId)
-                                              .delete();
-                                          if (context.mounted) {
-                                            Navigator.pop(context);
-                                            ScaffoldMessenger.of(
-                                              context,
-                                            ).showSnackBar(
-                                              const SnackBar(
-                                                content: Text(
-                                                  'User access removed.',
-                                                ),
-                                              ),
-                                            );
-                                          }
+                                          Navigator.pop(context);
+                                          // Guarded + audited (USER_DELETED);
+                                          // admins: Super Admin only; never the
+                                          // last Super Admin.
+                                          await _runAdminAction(
+                                            () => deleteUserAccount(db: _db, actor: _actor, targetUid: userId),
+                                            'User access removed.',
+                                          );
                                         },
                                         style: ElevatedButton.styleFrom(
                                           backgroundColor: Colors.red[700],
@@ -6879,6 +7058,7 @@ class _OwnerDashboardState extends State<OwnerDashboard> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text('Welcome, ${widget.name}', style: AppText.title),
+              const SuperAdminHomeBadge(showManageUsers: true),
               const SizedBox(height: 4),
               Text(
                 'Live overview — ${DateTime.now().toString().substring(0, 10)}',
@@ -7031,6 +7211,7 @@ class _OwnerDashboardState extends State<OwnerDashboard> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text('Welcome, ${widget.name}', style: AppText.title),
+          const SuperAdminHomeBadge(showManageUsers: true),
           const SizedBox(height: 4),
           Text(
             'Live overview — ${DateTime.now().toString().substring(0, 10)}',
@@ -21575,6 +21756,17 @@ class _SupervisorHomeState extends State<SupervisorHome> {
   }
 }
 
+// Supervisors' map: the existing Live Tracking screen (trucks, sites,
+// speed — view only; it has no edit / admin actions). Same reads as when
+// it is opened from a Work Session.
+@visibleForTesting
+WidgetBuilder? supervisorMapScreenOverride;
+
+void openSupervisorMap(BuildContext context) => Navigator.push(
+      context,
+      MaterialPageRoute(builder: supervisorMapScreenOverride ?? (_) => const LiveTrackingScreen()),
+    );
+
 // ---------------- SUPERVISOR CHOICE SCREEN ----------------
 // Shown by SupervisorHome when a supervisor has more than one destination.
 // Lists only `destinations` (already permission-resolved).
@@ -21673,6 +21865,25 @@ class SupervisorChoiceScreen extends StatelessWidget {
                               onTap: () => onSelected(destinations[i]),
                             ),
                           ],
+                          const SizedBox(height: 16),
+                          // Read-only Live Tracking map (the same screen the
+                          // Work Session map icon opens — it has no admin
+                          // controls). Not a destination: it opens on top.
+                          SizedBox(
+                            width: double.infinity,
+                            height: 52,
+                            child: OutlinedButton.icon(
+                              key: const ValueKey('supervisor-choice-map'),
+                              onPressed: () => openSupervisorMap(context),
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: Colors.white,
+                                side: BorderSide(color: Colors.white.withOpacity(0.7)),
+                                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                              ),
+                              icon: const Icon(Icons.map_outlined),
+                              label: const Text('Map (Live Tracking)', style: TextStyle(fontWeight: FontWeight.w700)),
+                            ),
+                          ),
                         ],
                       ),
                     ),
@@ -23007,18 +23218,30 @@ class _SupervisorScreenState extends State<SupervisorScreen> {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      'Welcome, ${widget.name}',
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.white,
+                    // Takes the space left by the header icons (long names
+                    // ellipsize instead of overflowing at 360-390 px).
+                    Flexible(
+                      child: Text(
+                        'Welcome, ${widget.name}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
                       ),
                     ),
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         const SupervisorSwitchButton(),
+                        IconButton(
+                          key: const ValueKey('supervisor-map'),
+                          tooltip: 'Map',
+                          icon: const Icon(Icons.map_outlined, color: Colors.white),
+                          onPressed: () => openSupervisorMap(context),
+                        ),
                         IconButton(
                           icon: const Icon(Icons.logout, color: Colors.white),
                           onPressed: () async {
@@ -23075,6 +23298,8 @@ class _SupervisorScreenState extends State<SupervisorScreen> {
                                       final machines = snapshot.data!.docs;
                                       return DropdownButtonFormField<String>(
                                         initialValue: _selectedMachineId,
+                                        // Fits 360-390 px phones (long names ellipsize).
+                                        isExpanded: true,
                                         decoration: InputDecoration(
                                           hintText: 'Choose a machine',
                                           prefixIcon: const Icon(
