@@ -47,7 +47,17 @@ class AdminAuditAction {
   static const userDeleted = 'USER_DELETED';
   static const superAdminGranted = 'SUPER_ADMIN_GRANTED';
   static const superAdminRevoked = 'SUPER_ADMIN_REVOKED';
+  static const manualEntryChanged = 'MANUAL_ENTRY_CHANGED';
+  static const autoBillNumberChanged = 'AUTO_BILL_NUMBER_CHANGED';
 }
+
+// users/{uid}.manualEntryAllowed (bool). Missing = true, so nobody changes
+// by surprise. False: the supervisor starts loads by QR scan only (Start
+// New Work offers "Other work" only).
+bool manualEntryAllowed(Map<String, dynamic>? userData) => userData?['manualEntryAllowed'] != false;
+
+const String kManualEntryOffMessage = 'Manual entry is turned off. Use the QR scan.';
+
 
 bool isAdminOrOwnerRole(Object? role) => role == kRoleAdmin || role == kRoleOwner;
 
@@ -239,6 +249,58 @@ Future<void> setUserDisabled({
   batch.update(ref, {'disabled': disabled, 'updatedAt': FieldValue.serverTimestamp(), 'updatedBy': actor.uid});
   batch.set(ref.collection('events').doc(),
       _event(AdminAuditAction.userDisabled, actor, field: 'disabled', oldValue: !disabled, newValue: disabled));
+  await batch.commit();
+}
+
+// Manual entry switch (Manage Users): admin / owner only, supervisors
+// only. Same batch: the user field + a MANUAL_ENTRY_CHANGED event.
+Future<void> setManualEntryAllowed({
+  required FirebaseFirestore db,
+  required AdminActor actor,
+  required String targetUid,
+  required bool allowed,
+}) async {
+  if (!isAdminOrOwnerRole(actor.data?['role'])) {
+    throw const AdminActionDenied('Only an admin or owner can change manual entry.');
+  }
+  final target = await _target(db, targetUid);
+  if (target['role'] != 'supervisor') {
+    throw const AdminActionDenied('Manual entry applies to supervisors only.');
+  }
+  final old = manualEntryAllowed(target);
+  if (old == allowed && target.containsKey('manualEntryAllowed')) return;
+  final ref = db.collection('users').doc(targetUid);
+  final batch = db.batch();
+  batch.update(ref, {'manualEntryAllowed': allowed, 'updatedAt': FieldValue.serverTimestamp(), 'updatedBy': actor.uid});
+  batch.set(ref.collection('events').doc(),
+      _event(AdminAuditAction.manualEntryChanged, actor, field: 'manualEntryAllowed', oldValue: old, newValue: allowed));
+  await batch.commit();
+}
+
+// Automatic bill number switch (Manage Users), per supervisor:
+// users/{uid}.autoBillNumber (missing = false). Admin / owner only,
+// supervisors only. Same batch: the field + an AUTO_BILL_NUMBER_CHANGED
+// event.
+Future<void> setAutoBillNumberForUser({
+  required FirebaseFirestore db,
+  required AdminActor actor,
+  required String targetUid,
+  required bool on,
+}) async {
+  if (!isAdminOrOwnerRole(actor.data?['role'])) {
+    throw const AdminActionDenied('Only an admin or owner can change the automatic bill number.');
+  }
+  final target = await _target(db, targetUid);
+  if (target['role'] != 'supervisor') {
+    throw const AdminActionDenied('The automatic bill number applies to supervisors only.');
+  }
+  final old = target['autoBillNumber'] == true;
+  if (old == on && target.containsKey('autoBillNumber')) return;
+  final ref = db.collection('users').doc(targetUid);
+  final batch = db.batch();
+  batch.update(ref, {'autoBillNumber': on, 'updatedAt': FieldValue.serverTimestamp(), 'updatedBy': actor.uid});
+  batch.set(ref.collection('events').doc(),
+      _event(AdminAuditAction.autoBillNumberChanged, actor, field: 'autoBillNumber', oldValue: old, newValue: on));
   await batch.commit();
 }
 

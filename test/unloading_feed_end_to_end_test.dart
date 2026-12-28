@@ -287,9 +287,10 @@ void main() {
         calls++;
       }
       // 4 report screens x (edit, add manual, delete, mark completed) +
-      // supervisor create + complete + GPS auto-complete + Site Reports
-      // "Change date" (changeSiteReportDate).
-      expect(calls, 20);
+      // supervisor create (typed number; and automatic bill number, whose
+      // feed entry is queued after the number transaction) + complete +
+      // GPS auto-complete + Site Reports "Change date" (changeSiteReportDate).
+      expect(calls, 21);
     });
   });
 

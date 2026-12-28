@@ -30,6 +30,16 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32"/>
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Loading Bill printing (lib/receipt_printer.dart, MainActivity.kt):
+         Classic Bluetooth SPP to the paired 58 mm printer. BLUETOOTH /
+         BLUETOOTH_ADMIN for Android 11 and lower; CONNECT (runtime) and
+         SCAN (neverForLocation, no location use) for Android 12+. -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"/>
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false"/>
     <application
         android:label="NODA Civimech Engineering"
         android:name="${applicationName}"

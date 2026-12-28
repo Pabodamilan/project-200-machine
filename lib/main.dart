@@ -43,6 +43,9 @@ import 'maps_auth_failure_stub.dart'
     as maps_auth_failure;
 import 'package:google_fonts/google_fonts.dart';
 import 'app_theme.dart';
+import 'loading_bill.dart';
+import 'bill_print_style_screen.dart';
+import 'loading_bills_screen.dart';
 import 'widgets/truck_parts_map.dart';
 import 'widgets/data_table_view.dart';
 import 'site_location.dart';
@@ -2024,6 +2027,40 @@ class AdminDashboard extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           _WebStaggeredFadeIn(
+            index: 11,
+            child: _buildMenuCard(
+              context,
+              icon: Icons.receipt,
+              title: 'Loading Bills',
+              subtitle: 'Printed bills, copies, print history, bill number',
+              color: Colors.brown,
+              onTap: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const LoadingBillsScreen()),
+                );
+              },
+            ),
+          ),
+          const SizedBox(height: 12),
+          _WebStaggeredFadeIn(
+            index: 11,
+            child: _buildMenuCard(
+              context,
+              icon: Icons.tune,
+              title: 'Bill print style',
+              subtitle: 'Central print settings for every phone',
+              color: Colors.brown,
+              onTap: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const BillPrintStyleScreen()),
+                );
+              },
+            ),
+          ),
+          const SizedBox(height: 12),
+          _WebStaggeredFadeIn(
             index: 12,
             child: _buildMenuCard(
               context,
@@ -2310,6 +2347,22 @@ class AdminDashboard extends StatelessWidget {
             onTap: () => Navigator.push(
               context,
               FadeSlideRoute(page: const ManagementSiteReportsScreen()),
+            ),
+          ),
+          WebSidebarItem(
+            icon: Icons.receipt,
+            label: 'Loading Bills',
+            onTap: () => Navigator.push(
+              context,
+              FadeSlideRoute(page: const LoadingBillsScreen()),
+            ),
+          ),
+          WebSidebarItem(
+            icon: Icons.tune,
+            label: 'Bill print style',
+            onTap: () => Navigator.push(
+              context,
+              FadeSlideRoute(page: const BillPrintStyleScreen()),
             ),
           ),
           WebSidebarItem(
@@ -3347,6 +3400,68 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
     }
   }
 
+  Future<void> _confirmManualEntry(String userId, Map<String, dynamic> data) async {
+    final allowed = manualEntryAllowed(data);
+    final userName = (data['name'] ?? 'this supervisor').toString();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        key: const ValueKey('manual-entry-confirm'),
+        title: Text(allowed ? 'Turn manual entry off?' : 'Allow manual entry?'),
+        content: Text(
+          allowed
+              ? '$userName will start loads by QR scan only. "Start New Work" keeps '
+                    'only Other work (Idle, Fuel Filling...).'
+              : '$userName may again start loads with "Start New Work" (manual fill).',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+          ElevatedButton(
+            key: const ValueKey('manual-entry-confirm-ok'),
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('CONFIRM'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await _runAdminAction(
+      () => setManualEntryAllowed(db: _db, actor: _actor, targetUid: userId, allowed: !allowed),
+      allowed ? 'Manual entry turned off (QR only)' : 'Manual entry allowed',
+    );
+  }
+
+  Future<void> _confirmAutoBillNumber(String userId, Map<String, dynamic> data) async {
+    final on = data['autoBillNumber'] == true;
+    final userName = (data['name'] ?? 'this supervisor').toString();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        key: const ValueKey('auto-bill-confirm'),
+        title: Text(on ? 'Turn automatic bill number off?' : 'Turn automatic bill number on?'),
+        content: Text(
+          on
+              ? "$userName's new bills will use the bill number typed for the load."
+              : "$userName's new bills get the next system number (0001, 0002 ...); "
+                    'they cannot type one.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')),
+          ElevatedButton(
+            key: const ValueKey('auto-bill-confirm-ok'),
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('CONFIRM'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await _runAdminAction(
+      () => setAutoBillNumberForUser(db: _db, actor: _actor, targetUid: userId, on: !on),
+      on ? 'Automatic bill number turned off' : 'Automatic bill number turned on',
+    );
+  }
+
   AdminActor get _actor =>
       AdminActor(uid: _myUid ?? '', name: (_meData?['name'] ?? '').toString(), data: _meData);
 
@@ -3721,6 +3836,32 @@ class _ManageUsersScreenState extends State<ManageUsersScreen> {
                               );
                             },
                           ),
+                          // Manual entry (QR-only switch): admin / owner.
+                          if (role == 'supervisor' && isAdminOrOwnerRole(_meData?['role']))
+                            IconButton(
+                              key: ValueKey('manage-users-manual-entry-$userId'),
+                              icon: Icon(
+                                manualEntryAllowed(data) ? Icons.edit_note : Icons.qr_code_scanner,
+                                color: manualEntryAllowed(data) ? Colors.green : Colors.orange,
+                              ),
+                              tooltip: manualEntryAllowed(data)
+                                  ? 'Manual entry: ON (tap for QR only)'
+                                  : 'QR only (tap to allow manual entry)',
+                              onPressed: () => _confirmManualEntry(userId, data),
+                            ),
+                          // Automatic bill number (per supervisor): admin / owner.
+                          if (role == 'supervisor' && isAdminOrOwnerRole(_meData?['role']))
+                            IconButton(
+                              key: ValueKey('manage-users-auto-bill-$userId'),
+                              icon: Icon(
+                                data['autoBillNumber'] == true ? Icons.pin : Icons.dialpad,
+                                color: data['autoBillNumber'] == true ? Colors.green : Colors.grey,
+                              ),
+                              tooltip: data['autoBillNumber'] == true
+                                  ? 'Automatic bill number: ON (tap to turn off)'
+                                  : 'Automatic bill number: OFF (tap to turn on)',
+                              onPressed: () => _confirmAutoBillNumber(userId, data),
+                            ),
                           if (role == 'supervisor')
                             IconButton(
                               icon: Icon(
@@ -6563,6 +6704,32 @@ class _OwnerDashboardState extends State<OwnerDashboard> {
         ),
         const SizedBox(height: 12),
         _appCardTile(
+          index: 4,
+          icon: Icons.receipt,
+          title: 'Loading Bills',
+          subtitle: 'Printed bills, copies and print history',
+          onTap: () {
+            Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const LoadingBillsScreen()),
+            );
+          },
+        ),
+        const SizedBox(height: 12),
+        _appCardTile(
+          index: 4,
+          icon: Icons.tune,
+          title: 'Bill print style',
+          subtitle: 'Central print settings for every phone',
+          onTap: () {
+            Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const BillPrintStyleScreen()),
+            );
+          },
+        ),
+        const SizedBox(height: 12),
+        _appCardTile(
           index: 5,
           icon: Icons.local_gas_station,
           title: 'Fuel Reports',
@@ -7293,6 +7460,22 @@ class _OwnerDashboardState extends State<OwnerDashboard> {
                   ),
                 ),
                 WebSidebarItem(
+                  icon: Icons.receipt,
+                  label: 'Loading Bills',
+                  onTap: () => Navigator.push(
+                    context,
+                    FadeSlideRoute(page: const LoadingBillsScreen()),
+                  ),
+                ),
+                WebSidebarItem(
+                  icon: Icons.tune,
+                  label: 'Bill print style',
+                  onTap: () => Navigator.push(
+                    context,
+                    FadeSlideRoute(page: const BillPrintStyleScreen()),
+                  ),
+                ),
+                WebSidebarItem(
                   icon: Icons.local_gas_station,
                   label: 'Fuel Reports',
                   onTap: () => Navigator.push(
@@ -7534,6 +7717,34 @@ class _ManagementDashboardState extends State<ManagementDashboard> {
           ),
           const SizedBox(height: 12),
           _WebStaggeredFadeIn(
+            index: 1,
+            child: DashboardMenuCard(
+              icon: Icons.receipt,
+              title: 'Loading Bills',
+              subtitle: 'Printed bills, copies and print history (view only)',
+              color: Colors.brown,
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const LoadingBillsScreen()),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          _WebStaggeredFadeIn(
+            index: 1,
+            child: DashboardMenuCard(
+              icon: Icons.tune,
+              title: 'Bill print style',
+              subtitle: 'Central print settings for every phone',
+              color: Colors.brown,
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const BillPrintStyleScreen()),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          _WebStaggeredFadeIn(
             index: 2,
             child: DashboardMenuCard(
               icon: Icons.map,
@@ -7760,6 +7971,22 @@ class _ManagementDashboardState extends State<ManagementDashboard> {
                   onTap: () => Navigator.push(
                     context,
                     FadeSlideRoute(page: const ManagementSiteReportsScreen()),
+                  ),
+                ),
+                WebSidebarItem(
+                  icon: Icons.receipt,
+                  label: 'Loading Bills',
+                  onTap: () => Navigator.push(
+                    context,
+                    FadeSlideRoute(page: const LoadingBillsScreen()),
+                  ),
+                ),
+                WebSidebarItem(
+                  icon: Icons.tune,
+                  label: 'Bill print style',
+                  onTap: () => Navigator.push(
+                    context,
+                    FadeSlideRoute(page: const BillPrintStyleScreen()),
                   ),
                 ),
                 WebSidebarItem(
@@ -9615,10 +9842,7 @@ class _TransportRecordScreenState extends State<TransportRecordScreen> {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  TextField(
-                    controller: billNumberController,
-                    decoration: const InputDecoration(labelText: 'Bill Number'),
-                  ),
+                  BillNumberEditField(controller: billNumberController, ref: ref),
                   const SizedBox(height: 10),
                   InkWell(
                     borderRadius: BorderRadius.circular(10),
@@ -12728,10 +12952,7 @@ class _DriverSalaryScreenState extends State<DriverSalaryScreen> {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  TextField(
-                    controller: billNumberController,
-                    decoration: const InputDecoration(labelText: 'Bill Number'),
-                  ),
+                  BillNumberEditField(controller: billNumberController, ref: ref),
                   const SizedBox(height: 10),
                   InkWell(
                     borderRadius: BorderRadius.circular(10),
@@ -15521,10 +15742,7 @@ class _TransportSummaryScreenState extends State<TransportSummaryScreen> {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  TextField(
-                    controller: billNumberController,
-                    decoration: const InputDecoration(labelText: 'Bill Number'),
-                  ),
+                  BillNumberEditField(controller: billNumberController, ref: ref),
                   const SizedBox(height: 10),
                   InkWell(
                     borderRadius: BorderRadius.circular(10),
@@ -19931,10 +20149,7 @@ class _ManagementSiteReportsScreenState
                     ),
                   ),
                   const SizedBox(height: 10),
-                  TextField(
-                    controller: billNumberController,
-                    decoration: const InputDecoration(labelText: 'Bill Number'),
-                  ),
+                  BillNumberEditField(controller: billNumberController, ref: ref),
                   const SizedBox(height: 10),
                   InkWell(
                     borderRadius: BorderRadius.circular(10),
@@ -21248,6 +21463,7 @@ class _ManagementSiteReportsScreenState
     int startIndex = 0,
     required Map<String, String> siteNameById,
     bool showMeters = false,
+    bool canReprintBills = false,
   }) {
     final truckNumberColIndex = 1 + _columns.indexOf('Truck Number');
     final billNumberColIndex = 1 + _columns.indexOf('Bill Number');
@@ -21432,6 +21648,45 @@ class _ManagementSiteReportsScreenState
                           data,
                         ),
                       ),
+                      // Loading Bill reprint (lib/loading_bill.dart) —
+                      // admin/owner only, supervisor loads only.
+                      if (canReprintBills &&
+                          (data['_ref'] as DocumentReference)
+                                  .parent
+                                  .parent
+                                  ?.parent
+                                  .id ==
+                              'daily_sessions')
+                        IconButton(
+                          key: ValueKey(
+                            'reprint-bill-${(data['_ref'] as DocumentReference).id}',
+                          ),
+                          icon: const Icon(
+                            Icons.receipt_long,
+                            color: AppTheme.primaryMid,
+                          ),
+                          tooltip: 'Loading bill',
+                          onPressed: () {
+                            final ref = data['_ref'] as DocumentReference;
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => LoadingBillScreen(
+                                  sessionId: ref.parent.parent!.id,
+                                  recordId: ref.id,
+                                  record: data,
+                                  loadingSiteId: data['siteId'] as String?,
+                                  loadingSiteName:
+                                      (data['siteName'] ?? '').toString(),
+                                  supervisorName:
+                                      (data['supervisorName'] ?? '').toString(),
+                                  firestoreOverride: widget.firestoreOverride,
+                                  currentUidOverride: widget.currentUidOverride,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
                       IconButton(
                         icon: const Icon(Icons.delete, color: Colors.red),
                         onPressed: () =>
@@ -21734,6 +21989,8 @@ class _ManagementSiteReportsScreenState
                               startIndex: pageStart,
                               siteNameById: _siteNameById,
                               showMeters: canViewReportMeters(role),
+                              canReprintBills:
+                                  role == 'admin' || role == 'owner',
                             ),
                             const SizedBox(height: 12),
                             Wrap(
@@ -23888,6 +24145,42 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
   @override
   void initState() {
     super.initState();
+    _refreshManualEntryAllowed();
+  }
+
+  // users/{me}.manualEntryAllowed (missing = true), read when the screen
+  // opens and again right before "Start New Work" opens. False: loads by
+  // QR scan only; Start New Work keeps "Other work" only.
+  bool _manualEntryAllowed = true;
+  // users/{me}.autoBillNumber (missing = false), read fresh with the flag
+  // above when Start New Work / the QR bill-number step opens. True: no
+  // Bill Number field; the load gets the next system number at start.
+  bool _autoBillNumber = false;
+
+  Future<bool> _refreshManualEntryAllowed() async => (await _refreshMyLoadFlags()).manual;
+
+  Future<({bool manual, bool auto})> _refreshMyLoadFlags() async {
+    try {
+      final uid = FirebaseAuth.instance.currentUser?.uid;
+      if (uid == null) return (manual: _manualEntryAllowed, auto: _autoBillNumber);
+      final me = await FirebaseFirestore.instance
+          .collection('users')
+          .doc(uid)
+          .get()
+          .timeout(const Duration(seconds: 5));
+      final allowed = manualEntryAllowed(me.data());
+      final auto = autoBillNumberOn(me.data());
+      if (mounted && (allowed != _manualEntryAllowed || auto != _autoBillNumber)) {
+        setState(() {
+          _manualEntryAllowed = allowed;
+          _autoBillNumber = auto;
+        });
+      }
+      return (manual: allowed, auto: auto);
+    } catch (_) {
+      // offline: last values read (Firestore also answers from its cache)
+      return (manual: _manualEntryAllowed, auto: _autoBillNumber);
+    }
   }
 
   @override
@@ -23984,6 +24277,11 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
     // non-loading category) is unaffected — this only changes the fields
     // set below, nothing about who's allowed to call this method or how.
     bool completeImmediately = false,
+    // users/{me}.autoBillNumber ON (loading work only): billNumber is
+    // ignored; the next system number is reserved in the SAME transaction
+    // that creates the record (LoadingBillService.startLoadWithAutoBillNumber).
+    // No number = no record (the caller shows the error).
+    bool autoBillNumber = false,
   }) async {
     await _pauseRunningRecord();
 
@@ -24018,7 +24316,21 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
     final newRef = _recordsRef.doc();
     final batch = FirebaseFirestore.instance.batch();
     String? resolvedUnloadingSiteId;
-    if (isLoadingCategory &&
+    final autoNumber = autoBillNumber && isLoadingCategory;
+    if (autoNumber &&
+        unloadingSiteName != null &&
+        unloadingSiteName.trim().isNotEmpty) {
+      // The number is only known inside the transaction: resolve the
+      // unloading site now, queue the feed entry once the number exists.
+      resolvedUnloadingSiteId = (await planUnloadingFeedEntry(
+        recordId: newRef.id,
+        oldSiteId: null,
+        unloadingSiteName: unloadingSiteName,
+        date: dateString,
+        time: FieldValue.serverTimestamp(),
+        sourceType: 'work_record',
+      )).siteId;
+    } else if (isLoadingCategory &&
         unloadingSiteName != null &&
         unloadingSiteName.trim().isNotEmpty) {
       resolvedUnloadingSiteId = await reconcileUnloadingFeedEntry(
@@ -24035,7 +24347,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
       );
     }
 
-    batch.set(newRef, {
+    Map<String, dynamic> recordData(String? billNo) => {
       'category': category,
       'isLoadingCategory': isLoadingCategory,
       'status': completeImmediately ? 'paused' : 'running',
@@ -24044,7 +24356,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
           ? null
           : FieldValue.serverTimestamp(),
       'truckNumber': truckNumber,
-      'billNumber': billNumber,
+      'billNumber': billNo,
       'unloadingSiteName': unloadingSiteName,
       // Forward-fix only (see unloading_feed's doc comment) — never
       // backfilled onto older docs.
@@ -24072,8 +24384,36 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
       'machineName': widget.machineName,
       'siteName': widget.siteName,
       'supervisorName': widget.supervisorName,
-    });
-    await commitWithUnloadingFeed(batch);
+    };
+    if (!autoNumber) {
+      batch.set(newRef, recordData(billNumber));
+      await commitWithUnloadingFeed(batch);
+      return newRef;
+    }
+    // Counter + bill_numbers registry + work record in one transaction.
+    final number = await LoadingBillService(FirebaseFirestore.instance).startLoadWithAutoBillNumber(
+      recordRef: newRef,
+      sessionId: widget.sessionId,
+      supervisorUid: FirebaseAuth.instance.currentUser?.uid ?? '',
+      recordData: recordData,
+    );
+    // The unloading feed shows the number like a typed one (same
+    // best-effort mirror as every other load).
+    if (unloadingSiteName != null && unloadingSiteName.trim().isNotEmpty) {
+      await reconcileUnloadingFeedEntry(
+        batch: batch,
+        recordId: newRef.id,
+        oldSiteId: null,
+        unloadingSiteName: unloadingSiteName,
+        billNumber: number,
+        lorryNumber: truckNumber,
+        date: dateString,
+        time: FieldValue.serverTimestamp(),
+        sourceType: 'work_record',
+        sourceRef: newRef,
+      );
+      await commitWithUnloadingFeed(batch);
+    }
     return newRef;
   }
 
@@ -24239,60 +24579,20 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
     required String? cube,
     required String category,
     required String? operatorName,
-  }) {
-    final billNumberController = TextEditingController();
-    String? errorText;
-    showDialog(
-      context: context,
-      // Entry step: an outside tap must not throw the typed data away.
-      barrierDismissible: false,
-      builder: (dialogContext) => UnsavedChangesGuard(
-        isDirty: () => true,
-        child: StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-          title: const Text('Enter Bill Number'),
-          content: TextField(
-            controller: billNumberController,
-            autofocus: true,
-            keyboardType: TextInputType.number,
-            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-            decoration: InputDecoration(
-              labelText: 'Bill Number',
-              border: const OutlineInputBorder(),
-              errorText: errorText,
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                final billNumber = billNumberController.text.trim();
-                if (billNumber.isEmpty) {
-                  setDialogState(() => errorText = 'Bill Number is required');
-                  return;
-                }
-                Navigator.pop(dialogContext);
-                _showQrLoadTypeDialog(
-                  truckNumber: truckNumber,
-                  driverName: driverName,
-                  cube: cube,
-                  category: category,
-                  billNumber: billNumber,
-                  operatorName: operatorName,
-                );
-              },
-              child: const Text('SUBMIT'),
-            ),
-          ],
-        ),
-      ),
-      ),
+  }) async {
+    // users/{me}.autoBillNumber, read fresh at this step. ON: no Bill
+    // Number step at all ('' = automatic, given when the load is created).
+    final auto = (await _refreshMyLoadFlags()).auto;
+    if (!mounted) return;
+    final billNumber = await showQrBillNumberDialog(context, autoBillNumber: auto);
+    if (billNumber == null || !mounted) return; // cancelled
+    _showQrLoadTypeDialog(
+      truckNumber: truckNumber,
+      driverName: driverName,
+      cube: cube,
+      category: category,
+      billNumber: billNumber,
+      operatorName: operatorName,
     );
   }
 
@@ -24326,6 +24626,9 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              // '' = automatic bill number (see showQrBillNumberDialog).
+              if (billNumber.isEmpty)
+                const AutoBillNumberNote(key: ValueKey('qr-auto-bill')),
               RadioListTile<String>(
                 contentPadding: EdgeInsets.zero,
                 dense: true,
@@ -24672,6 +24975,8 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
       final newDocRef = await _startNewWork(
         category: category,
         isLoadingCategory: true,
+        // '' only when the bill number step was skipped (automatic).
+        autoBillNumber: billNumber.isEmpty,
         truckNumber: truckNumber,
         billNumber: billNumber,
         unloadingSiteName: unloadingSiteName,
@@ -24707,7 +25012,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Failed to start load via QR scan: $e'),
+            content: Text(billNumber.isEmpty ? autoBillStartErrorText(e) : 'Failed to start load via QR scan: $e'),
             backgroundColor: Colors.red,
           ),
         );
@@ -24877,7 +25182,11 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
     return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
   }
 
-  void _showNewWorkDialog() {
+  Future<void> _showNewWorkDialog() async {
+    final flags = await _refreshMyLoadFlags();
+    final manualAllowed = flags.manual;
+    final autoBill = flags.auto;
+    if (!mounted) return;
     showDialog(
       context: context,
       // Entry step: an outside tap must not throw the typed data away.
@@ -24886,6 +25195,8 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
         loadingCategories: _loadingCategories,
         otherCategories: _otherCategories,
         currentSiteId: widget.siteId,
+        manualLoadAllowed: manualAllowed,
+        autoBillNumber: autoBill,
         onSubmit:
             (
               category,
@@ -24898,6 +25209,7 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
               cubeCount,
               machineOperatorName,
               loadType,
+              isLoadingCategory,
             ) async {
               Navigator.pop(context);
               // Same gap _submitViaQrScan had: this closure used to call
@@ -24923,12 +25235,15 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
                 print(
                   '[NEWWORK_DEBUG] category=$category, loadType=$loadType, '
                   'isPrivate=$isPrivate, completeImmediately=$isPrivate, '
-                  'isLoadingCategory='
-                  '${_loadingCategories.contains(category)}',
+                  'isLoadingCategory=$isLoadingCategory',
                 );
                 final newDocRef = await _startNewWork(
                   category: category,
-                  isLoadingCategory: _loadingCategories.contains(category),
+                  // From the dialog's Loading / Other work choice: a
+                  // Loading Type (site Availability option, same text the
+                  // QR flow saves) is always a load.
+                  isLoadingCategory: isLoadingCategory,
+                  autoBillNumber: autoBill && isLoadingCategory,
                   truckNumber: truckNumber,
                   billNumber: billNumber,
                   unloadingSiteName: unloadingSiteName,
@@ -24955,7 +25270,9 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
                 if (mounted) {
                   ScaffoldMessenger.of(context).showSnackBar(
                     SnackBar(
-                      content: Text('Failed to start task: $e'),
+                      content: Text(
+                        autoBill && isLoadingCategory ? autoBillStartErrorText(e) : 'Failed to start task: $e',
+                      ),
                       backgroundColor: Colors.red,
                     ),
                   );
@@ -25394,6 +25711,16 @@ class _WorkSessionScreenState extends State<WorkSessionScreen> {
                                       color: Colors.grey,
                                     ),
                                   ),
+                                  // Loading Bill (lib/loading_bill.dart).
+                                  if (data['isLoadingCategory'] == true)
+                                    PrintLoadBillButton(
+                                      sessionId: widget.sessionId,
+                                      recordId: doc.id,
+                                      record: data,
+                                      loadingSiteId: widget.siteId,
+                                      loadingSiteName: widget.siteName,
+                                      supervisorName: widget.supervisorName,
+                                    ),
                                 ],
                                 const SizedBox(height: 8),
                                 if (data['isCompleted'] == true)
@@ -25645,7 +25972,86 @@ class _QrScannerScreenState extends State<_QrScannerScreen> {
   }
 }
 
+// ---------------- QR FLOW: BILL NUMBER STEP ----------------
+// The typed bill number of a QR-started load. Automatic bill number ON:
+// no dialog, returns '' at once (the number is given when the load is
+// created). null = cancelled.
+Future<String?> showQrBillNumberDialog(BuildContext context, {required bool autoBillNumber}) async {
+  if (autoBillNumber) return '';
+  final billNumberController = TextEditingController();
+  String? errorText;
+  return showDialog<String>(
+    context: context,
+    // Entry step: an outside tap must not throw the typed data away.
+    barrierDismissible: false,
+    builder: (dialogContext) => UnsavedChangesGuard(
+      isDirty: () => true,
+      child: StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          key: const ValueKey('qr-bill-number-dialog'),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          title: const Text('Enter Bill Number'),
+          content: TextField(
+            key: const ValueKey('qr-bill-number'),
+            controller: billNumberController,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            decoration: InputDecoration(
+              labelText: 'Bill Number',
+              border: const OutlineInputBorder(),
+              errorText: errorText,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                final billNumber = billNumberController.text.trim();
+                if (billNumber.isEmpty) {
+                  setDialogState(() => errorText = 'Bill Number is required');
+                  return;
+                }
+                Navigator.pop(dialogContext, billNumber);
+              },
+              child: const Text('SUBMIT'),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 // ---------------- NEW WORK DIALOG ----------------
+// "Loading Type" options for Start New Work: the site's own Availability
+// list (sites/{siteId}.availableCategories, the same list the QR flow
+// offers), else the Admin master list (loading_availability_options, in
+// the Availability screen's order). Shown and saved exactly as stored.
+Future<List<String>> loadNewWorkLoadingTypes(FirebaseFirestore db, String siteId) async {
+  List<String> clean(Iterable<Object?> raw) {
+    final out = <String>[];
+    for (final r in raw) {
+      final v = (r ?? '').toString();
+      if (v.trim().isNotEmpty && !out.contains(v)) out.add(v);
+    }
+    return out;
+  }
+
+  if (siteId.isNotEmpty) {
+    final site = await db.collection('sites').doc(siteId).get();
+    final own = clean((site.data()?['availableCategories'] as List<dynamic>?) ?? const []);
+    if (own.isNotEmpty) return own;
+  }
+  final master = await db.collection('loading_availability_options').orderBy('createdAt').get();
+  return clean(master.docs.map((d) => d.data()['name']));
+}
+
 class NewWorkDialog extends StatefulWidget {
   final List<String> loadingCategories;
   final List<String> otherCategories;
@@ -25667,8 +26073,20 @@ class NewWorkDialog extends StatefulWidget {
     String? cubeCount,
     String? machineOperatorName,
     String loadType,
+    // True for every "Loading" choice (a Loading Type from the site's
+    // Availability list); false for "Other work".
+    bool isLoadingCategory,
   )
   onSubmit;
+  // Test seam; production passes none (FirebaseFirestore.instance).
+  final FirebaseFirestore? firestoreOverride;
+  // users/{uid}.manualEntryAllowed of the signed-in supervisor. False:
+  // no manual load ("Loading" blocked, use the QR scan); "Other work"
+  // (Idle, Fuel Filling...) stays, it has no QR flow.
+  final bool manualLoadAllowed;
+  // users/{uid}.autoBillNumber of the signed-in supervisor: no Bill Number
+  // field, the number is given when the load is created.
+  final bool autoBillNumber;
 
   const NewWorkDialog({
     super.key,
@@ -25676,6 +26094,9 @@ class NewWorkDialog extends StatefulWidget {
     required this.otherCategories,
     required this.currentSiteId,
     required this.onSubmit,
+    this.firestoreOverride,
+    this.manualLoadAllowed = true,
+    this.autoBillNumber = false,
   });
 
   @override
@@ -25687,13 +26108,40 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
   // every setState — picking a category, load type, distance lookup —
   // re-ran a query, re-subscribed both streams and flashed the operator
   // picker to a spinner).
-  late final Stream<QuerySnapshot> _pastDriversStream = FirebaseFirestore.instance
+  FirebaseFirestore get _db => widget.firestoreOverride ?? FirebaseFirestore.instance;
+
+  // "Loading" (default) or "Other work" (the old non-load list). Manual
+  // entry off: always "Other work".
+  late bool _otherWork = !widget.manualLoadAllowed;
+  // null while loading; empty = nothing configured.
+  List<String>? _loadingTypes;
+  String? _loadingTypesError;
+
+  @override
+  void initState() {
+    super.initState();
+    loadNewWorkLoadingTypes(_db, widget.currentSiteId).then(
+      (v) {
+        if (mounted) setState(() => _loadingTypes = v);
+      },
+      onError: (Object e) {
+        if (mounted) {
+          setState(() {
+            _loadingTypes = const [];
+            _loadingTypesError = '$e';
+          });
+        }
+      },
+    );
+  }
+
+  late final Stream<QuerySnapshot> _pastDriversStream = _db
       .collectionGroup('work_records')
       .where('truckDriverName', isNotEqualTo: null)
       .limit(50)
       .snapshots();
   late final Stream<QuerySnapshot> _operatorsStream =
-      FirebaseFirestore.instance.collection('users').where('canOperateMachine', isEqualTo: true).snapshots();
+      _db.collection('users').where('canOperateMachine', isEqualTo: true).snapshots();
 
   // Anything typed / picked that would be lost by closing.
   bool get _isDirty =>
@@ -25780,7 +26228,7 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
                     ),
                     Expanded(
                       child: StreamBuilder<QuerySnapshot>(
-                        stream: ReferenceCollectionCache.stream('sites'),
+                        stream: ReferenceCollectionCache.stream('sites', db: widget.firestoreOverride),
                         builder: (context, snapshot) {
                           if (!snapshot.hasData) {
                             return const Center(
@@ -25936,13 +26384,19 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
     }
   }
 
-  bool get _isLoadingCategory =>
-      _selectedCategory != null &&
-      widget.loadingCategories.contains(_selectedCategory);
+  // Any Loading Type picked under "Loading" is a load (reports, bill);
+  // "Other work" never is.
+  bool get _isLoadingCategory => _selectedCategory != null && !_otherWork;
 
   void _handleSubmit() {
+    if (!_otherWork && !widget.manualLoadAllowed) {
+      setState(() => _errorText = kManualEntryOffMessage);
+      return;
+    }
     if (_selectedCategory == null) {
-      setState(() => _errorText = 'Please select a work category.');
+      setState(
+        () => _errorText = _otherWork ? 'Please select a work category.' : 'Please select a loading type.',
+      );
       return;
     }
 
@@ -25952,7 +26406,7 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
         setState(() => _errorText = 'Please select a truck.');
         return;
       }
-      if (_billNumberController.text.trim().isEmpty) {
+      if (!widget.autoBillNumber && _billNumberController.text.trim().isEmpty) {
         setState(
           () => _errorText = 'Bill Number is required for loading work.',
         );
@@ -25988,7 +26442,8 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
       widget.onSubmit(
         _selectedCategory!,
         _selectedTruckNumber!.trim(),
-        _billNumberController.text.trim(),
+        // Automatic: given when the load is created.
+        widget.autoBillNumber ? '' : _billNumberController.text.trim(),
         unloadingSiteName,
         resolvedDistanceKm,
         null,
@@ -26000,6 +26455,7 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
             : _cubeController.text.trim(),
         _selectedOperatorName,
         _selectedLoadType,
+        true,
       );
     } else {
       widget.onSubmit(
@@ -26013,6 +26469,7 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
         null,
         null,
         'company',
+        false,
       );
     }
   }
@@ -26031,31 +26488,98 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Work Category',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            DropdownButtonFormField<String>(
-              initialValue: _selectedCategory,
-              decoration: InputDecoration(
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(10),
+            // First choice: a load (Loading Type from this site's
+            // Availability list) or other work (the old non-load list).
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: [
+                ChoiceChip(
+                  key: const ValueKey('new-work-kind-loading'),
+                  label: const Text('Loading'),
+                  selected: !_otherWork,
+                  // Manual entry off: disabled (loads by QR scan only).
+                  onSelected: !widget.manualLoadAllowed ? null : (_) => setState(() {
+                    if (_otherWork) _selectedCategory = null;
+                    _otherWork = false;
+                    _errorText = '';
+                  }),
                 ),
-              ),
-              items: [
-                ...widget.loadingCategories.map(
-                  (c) => DropdownMenuItem(value: c, child: Text('$c 🚛')),
-                ),
-                ...widget.otherCategories.map(
-                  (c) => DropdownMenuItem(value: c, child: Text(c)),
+                ChoiceChip(
+                  key: const ValueKey('new-work-kind-other'),
+                  label: const Text('Other work'),
+                  selected: _otherWork,
+                  onSelected: (_) => setState(() {
+                    if (!_otherWork) _selectedCategory = null;
+                    _otherWork = true;
+                    _errorText = '';
+                  }),
                 ),
               ],
-              onChanged: (val) => setState(() {
-                _selectedCategory = val;
-                _errorText = '';
-              }),
             ),
+            if (!widget.manualLoadAllowed)
+              Container(
+                key: const ValueKey('new-work-manual-off'),
+                margin: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: Colors.orange.shade50,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.orange.shade200),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(Icons.qr_code_scanner, size: 18, color: Colors.orange),
+                    SizedBox(width: 8),
+                    Expanded(child: Text(kManualEntryOffMessage)),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 12),
+            Text(
+              _otherWork ? 'Work Category' : 'Loading Type',
+              key: const ValueKey('new-work-category-label'),
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            if (!_otherWork && _loadingTypes == null)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 8),
+                child: LinearProgressIndicator(),
+              )
+            else if (!_otherWork && _loadingTypes!.isEmpty)
+              Text(
+                _loadingTypesError != null
+                    ? 'Could not load the loading types (check the connection).'
+                    : 'No loading types for this site. Ask Admin to set them '
+                          '(Site Management / Availability).',
+                key: const ValueKey('new-work-no-loading-types'),
+                style: const TextStyle(color: Colors.red),
+              )
+            else
+              DropdownButtonFormField<String>(
+                // Rebuilt when switching Loading / Other work so the old
+                // value never sticks to the other list.
+                key: ValueKey(_otherWork ? 'new-work-category' : 'new-work-loading-type'),
+                initialValue: _selectedCategory,
+                isExpanded: true,
+                decoration: InputDecoration(
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                items: [
+                  for (final c in _otherWork ? widget.otherCategories : _loadingTypes!)
+                    DropdownMenuItem(
+                      value: c,
+                      child: Text(_otherWork ? c : '$c 🚛', overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: (val) => setState(() {
+                  _selectedCategory = val;
+                  _errorText = '';
+                }),
+              ),
             if (_isLoadingCategory) ...[
               const SizedBox(height: 16),
               const Text(
@@ -26064,7 +26588,7 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
               ),
               const SizedBox(height: 8),
               StreamBuilder<QuerySnapshot>(
-                stream: ReferenceCollectionCache.stream('trucks'),
+                stream: ReferenceCollectionCache.stream('trucks', db: widget.firestoreOverride),
                 builder: (context, snapshot) {
                   final Set<String> truckNumbers = {};
                   // Truck Number -> assigned driver name (set via Truck
@@ -26141,17 +26665,21 @@ class _NewWorkDialogState extends State<NewWorkDialog> {
                 },
               ),
               const SizedBox(height: 12),
-              TextField(
-                controller: _billNumberController,
-                keyboardType: TextInputType.number,
-                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                decoration: InputDecoration(
-                  labelText: 'Bill Number *',
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
+              if (widget.autoBillNumber)
+                const AutoBillNumberNote(key: ValueKey('new-work-auto-bill'))
+              else
+                TextField(
+                  key: const ValueKey('new-work-bill-number'),
+                  controller: _billNumberController,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  decoration: InputDecoration(
+                    labelText: 'Bill Number *',
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
                   ),
                 ),
-              ),
               const SizedBox(height: 12),
               const Text(
                 'Unloading Site *',
